@@ -6,6 +6,7 @@ mod chart;
 mod config;
 mod export;
 mod format;
+mod guide;
 mod indicators;
 mod model;
 mod storage;

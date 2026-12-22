@@ -9,7 +9,7 @@
 use std::ops::RangeInclusive;
 
 use chrono::{DateTime, Local, Utc};
-use eframe::egui::{self, Color32, Stroke, Ui};
+use eframe::egui::{self, Color32, RichText, Stroke, Ui};
 use egui_plot::{
     Bar, BarChart, GridInput, GridMark, HLine, HPlacement, HoverPosition, Line, LineStyle, Plot,
 };
@@ -26,15 +26,27 @@ pub const BULL: Color32 = Color32::from_rgb(0x26, 0xa6, 0x9a);
 /// Color de las velas bajistas (cierre < apertura).
 pub const BEAR: Color32 = Color32::from_rgb(0xef, 0x53, 0x50);
 
-const SMA20_COLOR: Color32 = Color32::from_rgb(0xf5, 0xc5, 0x42);
-const SMA50_COLOR: Color32 = Color32::from_rgb(0x42, 0xa5, 0xf5);
-const SMA200_COLOR: Color32 = Color32::from_rgb(0xab, 0x47, 0xbc);
-const EMA20_COLOR: Color32 = Color32::from_rgb(0xff, 0x98, 0x00);
-const VOLUME_MA_COLOR: Color32 = Color32::from_rgb(0xff, 0xb7, 0x4d);
-const RSI_COLOR: Color32 = Color32::from_rgb(0xb3, 0x88, 0xff);
-const MACD_COLOR: Color32 = Color32::from_rgb(0x42, 0xa5, 0xf5);
-const SIGNAL_COLOR: Color32 = Color32::from_rgb(0xff, 0xb7, 0x4d);
-const GUIDE_COLOR: Color32 = Color32::from_rgb(0x4a, 0x55, 0x6e);
+// Colores de cada indicador. Son públicos para que la leyenda y la pestaña de
+// ayuda usen exactamente los mismos colores que la gráfica.
+pub const SMA20_COLOR: Color32 = Color32::from_rgb(0xf5, 0xc5, 0x42);
+pub const SMA50_COLOR: Color32 = Color32::from_rgb(0x42, 0xa5, 0xf5);
+pub const SMA200_COLOR: Color32 = Color32::from_rgb(0xab, 0x47, 0xbc);
+pub const EMA20_COLOR: Color32 = Color32::from_rgb(0xff, 0x98, 0x00);
+pub const EMA50_COLOR: Color32 = Color32::from_rgb(0xec, 0x40, 0x7a);
+pub const BOLLINGER_COLOR: Color32 = Color32::from_rgb(0x90, 0xca, 0xf9);
+pub const VWAP_COLOR: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
+pub const VOLUME_MA_COLOR: Color32 = Color32::from_rgb(0xff, 0xb7, 0x4d);
+pub const RSI_COLOR: Color32 = Color32::from_rgb(0xb3, 0x88, 0xff);
+pub const MACD_COLOR: Color32 = Color32::from_rgb(0x42, 0xa5, 0xf5);
+pub const SIGNAL_COLOR: Color32 = Color32::from_rgb(0xff, 0xb7, 0x4d);
+pub const STOCH_K_COLOR: Color32 = Color32::from_rgb(0xff, 0x70, 0x43);
+pub const STOCH_D_COLOR: Color32 = Color32::from_rgb(0x29, 0xb6, 0xf6);
+pub const ATR_COLOR: Color32 = Color32::from_rgb(0x4d, 0xd0, 0xe1);
+pub const GUIDE_COLOR: Color32 = Color32::from_rgb(0x4a, 0x55, 0x6e);
+const LEGEND_VALUE_COLOR: Color32 = Color32::from_rgb(0x9a, 0xa3, 0xb8);
+const LEGEND_SWATCH_SIZE: egui::Vec2 = egui::vec2(18.0, 10.0);
+/// Altura reservada para la fila de leyenda de cada gráfica.
+const LEGEND_HEIGHT: f32 = 26.0;
 
 const BODY_WIDTH: f64 = 0.68;
 const WICK_WIDTH: f64 = 0.12;
@@ -215,24 +227,38 @@ pub fn show(
     let sma50 = settings.sma50.then(|| indicators::sma(&closes, 50));
     let sma200 = settings.sma200.then(|| indicators::sma(&closes, 200));
     let ema20 = settings.ema20.then(|| indicators::ema(&closes, 20));
+    let ema50 = settings.ema50.then(|| indicators::ema(&closes, 50));
+    let bollinger = settings
+        .bollinger
+        .then(|| indicators::bollinger(&closes, 20, 2.0));
+    let vwap_series = settings.vwap.then(|| indicators::vwap(candles));
     let volume_ma = settings.volume_ma.then(|| indicators::sma(&volumes, 20));
     let rsi_series = settings.rsi.then(|| indicators::rsi(&closes, 14));
     let macd_series: Option<MacdSeries> =
         settings.macd.then(|| indicators::macd(&closes, 12, 26, 9));
+    let stoch_series = settings
+        .stochastic
+        .then(|| indicators::stochastic(candles, 14, 3, 3));
+    let atr_series = settings.atr.then(|| indicators::atr(candles, 14));
 
     // ---- Dimensiones ---------------------------------------------------------
     let avail = ui.available_size();
     let gap = 10.0;
-    let extras = usize::from(rsi_series.is_some()) + usize::from(macd_series.is_some());
-    let total_gaps = gap * (1 + extras) as f32;
+    let extras = usize::from(rsi_series.is_some())
+        + usize::from(macd_series.is_some())
+        + usize::from(stoch_series.is_some())
+        + usize::from(atr_series.is_some());
+    let plots = 2 + extras;
+    let total_gaps = gap * (1 + extras) as f32 + LEGEND_HEIGHT * plots as f32;
     let usable_h = (avail.y - total_gaps).max(240.0);
     let (volume_h, panel_h) = if extras == 0 {
         ((usable_h * 0.24).max(70.0), 0.0)
     } else {
-        (
-            (usable_h * 0.13).clamp(56.0, 100.0),
-            (usable_h * 0.15).clamp(64.0, 120.0),
-        )
+        let volume = (usable_h * 0.13).clamp(48.0, 100.0);
+        // Reparte como máximo el 60 % de la altura entre los paneles auxiliares
+        // para que la gráfica de precios siempre conserve sitio.
+        let panel = ((usable_h * 0.60) / extras as f32).clamp(48.0, 120.0);
+        (volume, panel)
     };
     let price_h = (usable_h - volume_h - panel_h * extras as f32).max(140.0);
     let width = avail.x.max(240.0);
@@ -364,6 +390,9 @@ pub fn show(
     let sma50_ref = sma50.as_deref();
     let sma200_ref = sma200.as_deref();
     let ema20_ref = ema20.as_deref();
+    let ema50_ref = ema50.as_deref();
+    let boll_ref = bollinger.as_ref();
+    let vwap_ref = vwap_series.as_deref();
     let price_tooltip = move |pos: &HoverPosition<'_>| -> Option<String> {
         let idx = hovered_index(pos)?;
         let mut text = tooltip_text(candles, idx, symbol, timeframe);
@@ -377,6 +406,13 @@ pub fn show(
         push_indicator("SMA 50", sma50_ref);
         push_indicator("SMA 200", sma200_ref);
         push_indicator("EMA 20", ema20_ref);
+        push_indicator("EMA 50", ema50_ref);
+        if let Some(b) = boll_ref {
+            push_indicator("Bollinger sup.", Some(b.upper.as_slice()));
+            push_indicator("Bollinger media", Some(b.middle.as_slice()));
+            push_indicator("Bollinger inf.", Some(b.lower.as_slice()));
+        }
+        push_indicator("VWAP", vwap_ref);
         Some(text)
     };
 
@@ -430,13 +466,104 @@ pub fn show(
         ))
     };
 
+    let stoch_ref = stoch_series.as_ref();
+    let stoch_tooltip = move |pos: &HoverPosition<'_>| -> Option<String> {
+        let idx = hovered_index(pos)?;
+        let c = &candles[idx];
+        let series = stoch_ref?;
+        let fmt_opt = |s: &[Option<f64>]| {
+            s.get(idx)
+                .copied()
+                .flatten()
+                .map(|v| fmt_decimal(v, 1))
+                .unwrap_or_else(|| "—".to_string())
+        };
+        Some(format!(
+            "{symbol} · {}\n%K (14, 3): {}\n%D (3): {}",
+            when_text(c.t, timeframe),
+            fmt_opt(&series.k),
+            fmt_opt(&series.d)
+        ))
+    };
+
+    let atr_ref = atr_series.as_deref();
+    let atr_tooltip = move |pos: &HoverPosition<'_>| -> Option<String> {
+        let idx = hovered_index(pos)?;
+        let c = &candles[idx];
+        let value = atr_ref
+            .and_then(|s| s.get(idx).copied().flatten())
+            .map(|v| fmt_decimal(v, format::decimals_for_price(c.c)))
+            .unwrap_or_else(|| "—".to_string());
+        Some(format!(
+            "{symbol} · {}\nATR (14): {value}",
+            when_text(c.t, timeframe)
+        ))
+    };
+
     let axes_group = egui::Id::new("alpaca_chart_axes");
     let cursor_group = egui::Id::new("alpaca_chart_cursor");
 
-    // `true` para la gráfica que queda más abajo: es la única que muestra las fechas.
+    // Solo la gráfica que queda más abajo muestra las etiquetas de fecha.
     let show_x_on_volume = extras == 0;
+    let rsi_is_bottom = rsi_series.is_some() && macd_series.is_none() && stoch_series.is_none() && atr_series.is_none();
+    let macd_is_bottom = macd_series.is_some() && stoch_series.is_none() && atr_series.is_none();
+    let stoch_is_bottom = stoch_series.is_some() && atr_series.is_none();
 
     // ---- Gráfica de precios (velas + indicadores superpuestos) -----------------
+    ui.horizontal_wrapped(|ui| {
+        legend_item(ui, BULL, LegendStyle::Bar, "Alcista", None);
+        legend_item(ui, BEAR, LegendStyle::Bar, "Bajista", None);
+        for (series, name, color, style) in [
+            (sma20_ref, "SMA 20", SMA20_COLOR, LegendStyle::Line),
+            (sma50_ref, "SMA 50", SMA50_COLOR, LegendStyle::Line),
+            (sma200_ref, "SMA 200", SMA200_COLOR, LegendStyle::Line),
+            (ema20_ref, "EMA 20", EMA20_COLOR, LegendStyle::Line),
+            (ema50_ref, "EMA 50", EMA50_COLOR, LegendStyle::Line),
+        ] {
+            if let Some(series) = series {
+                legend_item(
+                    ui,
+                    color,
+                    style,
+                    name,
+                    last_value(series).map(|v| fmt_decimal(v, price_decimals)),
+                );
+            }
+        }
+        if let Some(b) = boll_ref {
+            legend_item(
+                ui,
+                BOLLINGER_COLOR,
+                LegendStyle::Line,
+                "Bollinger sup.",
+                last_value(&b.upper).map(|v| fmt_decimal(v, price_decimals)),
+            );
+            legend_item(
+                ui,
+                BOLLINGER_COLOR,
+                LegendStyle::Dashed,
+                "Bollinger media",
+                last_value(&b.middle).map(|v| fmt_decimal(v, price_decimals)),
+            );
+            legend_item(
+                ui,
+                BOLLINGER_COLOR,
+                LegendStyle::Line,
+                "Bollinger inf.",
+                last_value(&b.lower).map(|v| fmt_decimal(v, price_decimals)),
+            );
+        }
+        if let Some(series) = vwap_ref {
+            legend_item(
+                ui,
+                VWAP_COLOR,
+                LegendStyle::Line,
+                "VWAP",
+                last_value(series).map(|v| fmt_decimal(v, price_decimals)),
+            );
+        }
+    });
+
     let mut price_plot = base_plot(
         "alpaca_price_plot",
         price_h,
@@ -474,6 +601,7 @@ pub fn show(
             (sma50_ref, "SMA 50", SMA50_COLOR),
             (sma200_ref, "SMA 200", SMA200_COLOR),
             (ema20_ref, "EMA 20", EMA20_COLOR),
+            (ema50_ref, "EMA 50", EMA50_COLOR),
         ] {
             if let Some(series) = series {
                 plot_ui.line(
@@ -483,11 +611,49 @@ pub fn show(
                 );
             }
         }
+        if let Some(b) = boll_ref {
+            plot_ui.line(
+                Line::new("Bollinger sup.", line_points(&b.upper, scale))
+                    .color(BOLLINGER_COLOR)
+                    .width(1.3),
+            );
+            plot_ui.line(
+                Line::new("Bollinger media", line_points(&b.middle, scale))
+                    .color(BOLLINGER_COLOR)
+                    .style(LineStyle::dashed_dense())
+                    .width(1.2),
+            );
+            plot_ui.line(
+                Line::new("Bollinger inf.", line_points(&b.lower, scale))
+                    .color(BOLLINGER_COLOR)
+                    .width(1.3),
+            );
+        }
+        if let Some(series) = vwap_ref {
+            plot_ui.line(
+                Line::new("VWAP", line_points(series, scale))
+                    .color(VWAP_COLOR)
+                    .width(1.4),
+            );
+        }
     });
 
     ui.add_space(gap);
 
     // ---- Gráfica de volumen ------------------------------------------------------
+    ui.horizontal_wrapped(|ui| {
+        legend_item(ui, BULL, LegendStyle::Bar, "Volumen alcista", None);
+        legend_item(ui, BEAR, LegendStyle::Bar, "Volumen bajista", None);
+        if let Some(series) = volume_ma.as_deref() {
+            legend_item(
+                ui,
+                VOLUME_MA_COLOR,
+                LegendStyle::Line,
+                "Media 20",
+                last_value(series).map(fmt_volume_compact),
+            );
+        }
+    });
     let mut volume_plot = base_plot(
         "alpaca_volume_plot",
         volume_h,
@@ -531,7 +697,17 @@ pub fn show(
     // ---- RSI ----------------------------------------------------------------------
     if let Some(series) = rsi_series.as_deref() {
         ui.add_space(gap);
-        let is_bottom = macd_series.is_none();
+        ui.horizontal_wrapped(|ui| {
+            legend_item(
+                ui,
+                RSI_COLOR,
+                LegendStyle::Line,
+                "RSI (14)",
+                last_value(series).map(|v| fmt_decimal(v, 1)),
+            );
+            legend_item(ui, GUIDE_COLOR, LegendStyle::Dashed, "Guías 30 / 70", None);
+        });
+        let is_bottom = rsi_is_bottom;
         let mut plot = base_plot("alpaca_rsi_plot", panel_h, width, axes_group, cursor_group)
             .allow_boxed_zoom(false)
             .show_grid([true, true])
@@ -569,16 +745,36 @@ pub fn show(
     // ---- MACD ---------------------------------------------------------------------
     if let Some(series) = macd_series.as_ref() {
         ui.add_space(gap);
+        ui.horizontal_wrapped(|ui| {
+            legend_item(
+                ui,
+                MACD_COLOR,
+                LegendStyle::Line,
+                "MACD",
+                last_value(&series.macd).map(|v| fmt_decimal(v, 3)),
+            );
+            legend_item(
+                ui,
+                SIGNAL_COLOR,
+                LegendStyle::Line,
+                "Señal",
+                last_value(&series.signal).map(|v| fmt_decimal(v, 3)),
+            );
+            legend_item(ui, BULL, LegendStyle::Bar, "Histograma +", None);
+            legend_item(ui, BEAR, LegendStyle::Bar, "Histograma −", None);
+        });
         let mut plot = base_plot("alpaca_macd_plot", panel_h, width, axes_group, cursor_group)
             .allow_boxed_zoom(false)
             .show_grid([true, true])
             .x_grid_spacer(x_grid)
             .y_axis_formatter(y_plain_formatter)
             .label_formatter(macd_tooltip);
-        plot = plot
-            .show_x(true)
-            .show_axes([true, true])
-            .x_axis_formatter(x_formatter);
+        if macd_is_bottom {
+            plot = plot
+                .show_x(true)
+                .show_axes([true, true])
+                .x_axis_formatter(x_formatter);
+        }
         if reset_view {
             plot = plot.reset();
         }
@@ -622,6 +818,167 @@ pub fn show(
             );
         });
     }
+
+    // ---- Estocástico --------------------------------------------------------------
+    if let Some(series) = stoch_ref {
+        ui.add_space(gap);
+        ui.horizontal_wrapped(|ui| {
+            legend_item(
+                ui,
+                STOCH_K_COLOR,
+                LegendStyle::Line,
+                "%K (14, 3)",
+                last_value(&series.k).map(|v| fmt_decimal(v, 1)),
+            );
+            legend_item(
+                ui,
+                STOCH_D_COLOR,
+                LegendStyle::Line,
+                "%D (3)",
+                last_value(&series.d).map(|v| fmt_decimal(v, 1)),
+            );
+            legend_item(ui, GUIDE_COLOR, LegendStyle::Dashed, "Guías 20 / 80", None);
+        });
+        let mut plot = base_plot(
+            "alpaca_stoch_plot",
+            panel_h,
+            width,
+            axes_group,
+            cursor_group,
+        )
+        .allow_boxed_zoom(false)
+        .show_grid([true, true])
+        .x_grid_spacer(x_grid)
+        .y_axis_formatter(|mark: GridMark, _r: &RangeInclusive<f64>| fmt_decimal(mark.value, 0))
+        .label_formatter(stoch_tooltip);
+        if stoch_is_bottom {
+            plot = plot
+                .show_x(true)
+                .show_axes([true, true])
+                .x_axis_formatter(x_formatter);
+        }
+        if reset_view {
+            plot = plot.reset();
+        }
+        plot = plot.include_y(0.0).include_y(100.0);
+        plot.show(ui, |plot_ui| {
+            for level in [20.0, 80.0] {
+                let name = fmt_decimal(level, 0);
+                plot_ui.hline(
+                    HLine::new(name, level)
+                        .color(GUIDE_COLOR)
+                        .style(LineStyle::dashed_dense())
+                        .width(1.0),
+                );
+            }
+            plot_ui.line(
+                Line::new("%K (14, 3)", line_points(&series.k, PriceScale::Linear))
+                    .color(STOCH_K_COLOR)
+                    .width(1.6),
+            );
+            plot_ui.line(
+                Line::new("%D (3)", line_points(&series.d, PriceScale::Linear))
+                    .color(STOCH_D_COLOR)
+                    .width(1.4),
+            );
+        });
+    }
+
+    // ---- ATR ----------------------------------------------------------------------
+    if let Some(series) = atr_ref {
+        ui.add_space(gap);
+        ui.horizontal_wrapped(|ui| {
+            legend_item(
+                ui,
+                ATR_COLOR,
+                LegendStyle::Line,
+                "ATR (14)",
+                last_value(series).map(|v| fmt_decimal(v, price_decimals)),
+            );
+        });
+        let mut plot = base_plot("alpaca_atr_plot", panel_h, width, axes_group, cursor_group)
+            .allow_boxed_zoom(false)
+            .show_grid([true, true])
+            .x_grid_spacer(x_grid)
+            .y_axis_formatter(y_plain_formatter)
+            .label_formatter(atr_tooltip);
+        // Si el ATR está activo siempre es el panel inferior.
+        plot = plot
+            .show_x(true)
+            .show_axes([true, true])
+            .x_axis_formatter(x_formatter);
+        if reset_view {
+            plot = plot.reset();
+        }
+        plot = plot.include_y(0.0);
+        plot.show(ui, |plot_ui| {
+            plot_ui.line(
+                Line::new("ATR (14)", line_points(series, PriceScale::Linear))
+                    .color(ATR_COLOR)
+                    .width(1.6),
+            );
+        });
+    }
+}
+
+/// Último valor válido de una serie (para mostrarlo en la leyenda).
+fn last_value(series: &[Option<f64>]) -> Option<f64> {
+    series
+        .iter()
+        .rev()
+        .filter_map(|v| *v)
+        .find(|v| v.is_finite())
+}
+
+#[derive(Debug, Clone, Copy)]
+enum LegendStyle {
+    Line,
+    Dashed,
+    Bar,
+}
+
+/// Elemento de leyenda: muestra de color + nombre del indicador + valor actual.
+fn legend_item(
+    ui: &mut Ui,
+    color: Color32,
+    style: LegendStyle,
+    name: &str,
+    value: Option<String>,
+) {
+    let (rect, _) = ui.allocate_exact_size(LEGEND_SWATCH_SIZE, egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    let y = rect.center().y;
+    match style {
+        LegendStyle::Line => {
+            painter.line_segment(
+                [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
+                Stroke::new(2.0, color),
+            );
+        }
+        LegendStyle::Dashed => {
+            let mut x = rect.left();
+            while x < rect.right() {
+                let end = (x + 5.0).min(rect.right());
+                painter.line_segment(
+                    [egui::pos2(x, y), egui::pos2(end, y)],
+                    Stroke::new(2.0, color),
+                );
+                x += 8.0;
+            }
+        }
+        LegendStyle::Bar => {
+            painter.rect_filled(
+                egui::Rect::from_center_size(rect.center(), egui::vec2(10.0, 10.0)),
+                1.0,
+                color,
+            );
+        }
+    }
+    ui.label(RichText::new(name).size(12.0).color(color));
+    if let Some(value) = value {
+        ui.label(RichText::new(value).size(12.0).color(LEGEND_VALUE_COLOR));
+    }
+    ui.add_space(6.0);
 }
 
 /// Configuración común a todas las gráficas: ejes ocultos salvo el Y, zoom y
@@ -810,20 +1167,53 @@ mod tests {
         // siempre miden lo mismo que la entrada.
         let closes: Vec<f64> = (0..60).map(|i| 100.0 + (i as f64).sin() * 5.0).collect();
         let volumes = vec![1000.0; 60];
+        let candles: Vec<Candle> = closes
+            .iter()
+            .enumerate()
+            .map(|(i, c)| Candle {
+                t: "2025-01-02T05:00:00Z".parse::<DateTime<Utc>>().unwrap()
+                    + chrono::Duration::days(i as i64),
+                o: *c,
+                h: *c + 1.0,
+                l: *c - 1.0,
+                c: *c,
+                v: 1000.0,
+                n: None,
+                vw: None,
+            })
+            .collect();
         for series in [
             indicators::sma(&closes, 20),
             indicators::sma(&closes, 50),
             indicators::sma(&closes, 200),
             indicators::ema(&closes, 20),
+            indicators::ema(&closes, 50),
             indicators::sma(&volumes, 20),
             indicators::rsi(&closes, 14),
+            indicators::atr(&candles, 14),
         ] {
             assert_eq!(series.len(), closes.len());
         }
+        let b = indicators::bollinger(&closes, 20, 2.0);
+        assert_eq!(b.middle.len(), closes.len());
+        assert_eq!(b.upper.len(), closes.len());
+        assert_eq!(b.lower.len(), closes.len());
+        assert_eq!(indicators::vwap(&candles).len(), closes.len());
+        let st = indicators::stochastic(&candles, 14, 3, 3);
+        assert_eq!(st.k.len(), closes.len());
+        assert_eq!(st.d.len(), closes.len());
         let m = indicators::macd(&closes, 12, 26, 9);
         assert_eq!(m.macd.len(), closes.len());
         assert_eq!(m.signal.len(), closes.len());
         assert_eq!(m.histogram.len(), closes.len());
+    }
+
+    #[test]
+    fn last_value_skips_none_and_picks_the_most_recent() {
+        let series = [Some(1.0), None, Some(2.5), None];
+        assert_eq!(last_value(&series), Some(2.5));
+        assert_eq!(last_value(&[None, None]), None);
+        assert_eq!(last_value(&[Some(f64::NAN)]), None);
     }
 
     #[test]

@@ -16,11 +16,20 @@ y la gráfica con [`egui_plot`](https://github.com/emilk/egui_plot).
 - **Tooltips** con apertura, máximo, mínimo, cierre, volumen, operaciones y VWAP de
   la vela bajo el cursor, además del valor de cada indicador activo.
 - **Indicadores técnicos** (menú *Indicadores*):
-  - Medias sobre el precio: **SMA 20**, **SMA 50**, **SMA 200** y **EMA 20**.
+  - Medias sobre el precio: **SMA 20**, **SMA 50**, **SMA 200**, **EMA 20** y **EMA 50**.
+  - **Bandas de Bollinger** (20, 2) y **VWAP** acumulado.
   - **Volumen medio** (SMA 20) superpuesto a las barras de volumen.
   - Panel **RSI (14)** de Wilder con guías en 30 y 70.
   - Panel **MACD (12, 26, 9)** con línea MACD, señal e histograma.
+  - Panel **Estocástico (14, 3, 3)** con guías en 20 y 80.
+  - Panel **ATR (14)** de Wilder.
   - **Escala logarítmica** de precios.
+- **Leyenda con colores**: encima de cada gráfica se muestra el color, el nombre
+  y el último valor de cada indicador activo, además de las velas alcistas y
+  bajistas y las guías discontinuas.
+- **Pestaña «Indicadores»**: guía integrada que explica cada indicador (qué es,
+  cómo se calcula, cómo interpretarlo y advertencias) usando los mismos colores
+  que la gráfica.
 - **Buscador de símbolos** con autocompletado (por ticker o nombre de empresa):
   escribe en el campo *Símbolo* y elige una sugerencia.
 - **Watchlist** lateral: añade el símbolo actual, quita entradas o pulsa una para
@@ -132,7 +141,8 @@ src/
 ├── alpaca.rs     Cliente HTTP de velas y activos, paginación, reintentos y errores.
 ├── model.rs      Tipos de dominio (velas, activos, temporalidad, rango, feed, resumen).
 ├── format.rs     Formato de números y fechas en español.
-├── indicators.rs Cálculo de SMA, EMA, RSI y MACD.
+├── guide.rs      Pestaña de ayuda que explica cada indicador.
+├── indicators.rs Cálculo de SMA, EMA, Bollinger, VWAP, RSI, MACD, estocástico y ATR.
 ├── storage.rs    Preferencias persistentes y caché en disco.
 ├── chart.rs      Dibujo de velas, volumen, indicadores y paneles con egui_plot.
 ├── stream.rs     Streaming en vivo por WebSocket (autenticación, trades, reconexión).

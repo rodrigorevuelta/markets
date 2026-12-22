@@ -25,9 +25,14 @@ pub struct IndicatorSettings {
     pub sma50: bool,
     pub sma200: bool,
     pub ema20: bool,
+    pub ema50: bool,
+    pub bollinger: bool,
+    pub vwap: bool,
     pub volume_ma: bool,
     pub rsi: bool,
     pub macd: bool,
+    pub stochastic: bool,
+    pub atr: bool,
     pub log_scale: bool,
 }
 
@@ -38,9 +43,14 @@ impl Default for IndicatorSettings {
             sma50: true,
             sma200: false,
             ema20: false,
+            ema50: false,
+            bollinger: false,
+            vwap: false,
             volume_ma: true,
             rsi: false,
             macd: false,
+            stochastic: false,
+            atr: false,
             log_scale: false,
         }
     }

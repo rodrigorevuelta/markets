@@ -14,6 +14,7 @@ use crate::alpaca::{AlpacaClient, BarsQuery};
 use crate::chart::{self, BEAR, BULL, ChartMeta};
 use crate::config::Config;
 use crate::export;
+use crate::guide;
 use crate::format::{
     self, fmt_datetime_local, fmt_decimal, fmt_pct, fmt_signed, fmt_volume_compact,
 };
@@ -33,6 +34,9 @@ const PNG_REQUEST_ID: u32 = 0x414c_5041;
 const MAX_SUGGESTIONS: usize = 8;
 /// Ancho fijo del botón de cada símbolo en la watchlist (todas las filas iguales).
 const WATCHLIST_BUTTON_WIDTH: f32 = 118.0;
+/// Altura común de todos los controles de la barra de filtros (campos,
+/// desplegables, botones y casillas) para que queden alineados entre sí.
+const TOOLBAR_CONTROL_HEIGHT: f32 = 28.0;
 
 // Paleta de la aplicación (estilo oscuro).
 const BG: Color32 = Color32::from_rgb(0x13, 0x17, 0x22);
@@ -49,6 +53,13 @@ const INFO_BORDER: Color32 = Color32::from_rgb(0x2c, 0x5a, 0x6e);
 const INFO_TEXT: Color32 = Color32::from_rgb(0xa8, 0xdc, 0xea);
 const OK_GREEN: Color32 = Color32::from_rgb(0x26, 0xa6, 0x9a);
 const WARN: Color32 = Color32::from_rgb(0xff, 0xb7, 0x4d);
+
+/// Pestañas principales de la aplicación.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MainTab {
+    Chart,
+    Guide,
+}
 
 #[derive(Debug)]
 struct FetchResult {
@@ -87,6 +98,9 @@ pub struct AlpacaChartApp {
 
     // Preferencias persistentes
     settings: Settings,
+
+    // Pestaña visible (gráfica o guía de indicadores)
+    tab: MainTab,
 
     // Controles de la barra superior
     symbol_input: String,
@@ -197,6 +211,7 @@ impl AlpacaChartApp {
             auto_refresh: settings.auto_refresh,
             live: settings.live,
             settings,
+            tab: MainTab::Chart,
             loading: false,
             request_seq: 0,
             active_request: None,
@@ -662,12 +677,29 @@ impl AlpacaChartApp {
         // que los controles pasen a otra línea en ventanas estrechas.
         let mut edit_rect = egui::Rect::NOTHING;
         ui.horizontal_wrapped(|ui| {
+            // Misma altura mínima para todos los widgets interactivos de la fila.
+            ui.spacing_mut().interact_size.y = TOOLBAR_CONTROL_HEIGHT;
             ui.label(
                 RichText::new("Alpaca Chart")
                     .strong()
                     .size(18.0)
                     .color(Color32::WHITE),
             );
+            ui.separator();
+            if ui
+                .selectable_label(self.tab == MainTab::Chart, "Gráfica")
+                .on_hover_text("Gráfica de velas e indicadores")
+                .clicked()
+            {
+                self.tab = MainTab::Chart;
+            }
+            if ui
+                .selectable_label(self.tab == MainTab::Guide, "Indicadores")
+                .on_hover_text("Pestaña de ayuda: cómo funciona cada indicador y qué color tiene")
+                .clicked()
+            {
+                self.tab = MainTab::Guide;
+            }
             ui.separator();
 
             ui.label(RichText::new("Símbolo").color(MUTED));
@@ -676,7 +708,10 @@ impl AlpacaChartApp {
                     egui::TextEdit::singleline(&mut self.symbol_input)
                         .desired_width(88.0)
                         .hint_text("AAPL")
-                        .char_limit(15),
+                        .char_limit(15)
+                        // Margen vertical simétrico para que la caja mida lo mismo
+                        // que los desplegables y botones de al lado.
+                        .margin(egui::Margin::symmetric(4, 5)),
                 )
                 .on_hover_text(
                     "Ticker de la empresa (por ejemplo AAPL, MSFT, TSLA o BRK.B). Escribe para ver sugerencias.",
@@ -781,11 +816,16 @@ impl AlpacaChartApp {
                 ui.checkbox(&mut ind.sma50, "SMA 50");
                 ui.checkbox(&mut ind.sma200, "SMA 200");
                 ui.checkbox(&mut ind.ema20, "EMA 20");
+                ui.checkbox(&mut ind.ema50, "EMA 50");
+                ui.checkbox(&mut ind.bollinger, "Bandas de Bollinger (20, 2)");
+                ui.checkbox(&mut ind.vwap, "VWAP");
                 ui.separator();
                 ui.label(RichText::new("Paneles y volumen").color(MUTED).size(12.0));
                 ui.checkbox(&mut ind.volume_ma, "Volumen medio (20)");
                 ui.checkbox(&mut ind.rsi, "RSI (14)");
                 ui.checkbox(&mut ind.macd, "MACD (12, 26, 9)");
+                ui.checkbox(&mut ind.stochastic, "Estocástico (14, 3, 3)");
+                ui.checkbox(&mut ind.atr, "ATR (14)");
                 ui.separator();
                 ui.checkbox(&mut ind.log_scale, "Escala logarítmica de precios");
             })
@@ -1355,7 +1395,7 @@ impl eframe::App for AlpacaChartApp {
                 .show(ui, |ui| self.toolbar_ui(ui));
         }
 
-        if self.data.is_some() {
+        if self.data.is_some() && self.tab == MainTab::Chart {
             egui::Panel::bottom("statusbar")
                 .resizable(false)
                 .frame(
@@ -1366,7 +1406,8 @@ impl eframe::App for AlpacaChartApp {
                 .show(ui, |ui| self.status_ui(ui));
         }
 
-        if self.settings.show_watchlist && self.setup_error.is_none() {
+        if self.settings.show_watchlist && self.setup_error.is_none() && self.tab == MainTab::Chart
+        {
             egui::Panel::left("watchlist")
                 .resizable(false)
                 .exact_size(182.0)
@@ -1384,7 +1425,16 @@ impl eframe::App for AlpacaChartApp {
                     .fill(BG)
                     .inner_margin(egui::Margin::symmetric(16, 12)),
             )
-            .show(ui, |ui| self.central_ui(ui));
+            .show(ui, |ui| match self.tab {
+                MainTab::Chart => self.central_ui(ui),
+                MainTab::Guide => {
+                    if let Some(message) = self.setup_error.clone() {
+                        credentials_card(ui, &message);
+                    } else {
+                        guide::show(ui);
+                    }
+                }
+            });
 
         // Mantiene el texto nítido y la interfaz viva mientras se está cargando.
         if self.loading {

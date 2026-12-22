@@ -1,0 +1,24 @@
+[package]
+name = "alpaca-chart"
+version = "0.1.0"
+edition = "2024"
+description = "App de escritorio en Rust que consume datos de Alpaca y grafica las cotizaciones de una empresa"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+dotenvy = "0.15"
+eframe = { version = "0.35", features = ["persistence"] }
+egui_plot = "0.36"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+reqwest = { version = "0.12", features = ["blocking", "json"] }
+rfd = "0.18.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tungstenite = { version = "0.30.0", features = ["native-tls"] }
+
+# En compilaciones de desarrollo, optimiza las dependencias para que la interfaz
+# y la gráfica vayan fluidas aunque el binario se compile en modo debug.
+[profile.dev.package."*"]
+opt-level = 2

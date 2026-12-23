@@ -2174,6 +2174,62 @@ impl MarketsApp {
         }
     }
 
+    /// Logotipo de Markets para la barra de título: insignia azul redondeada
+    /// con tres velas japonesas ascendentes (cian, blanca y dorada).
+    fn brand_logo_ui(ui: &mut Ui) -> egui::Response {
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
+        if !ui.is_rect_visible(rect) {
+            return response;
+        }
+
+        let painter = ui.painter();
+        let origin = rect.min;
+        let at = |x: f32, y: f32| origin + egui::vec2(x, y);
+
+        // Insignia con un ligero brillo interior.
+        painter.rect_filled(rect, 6.0, egui::Color32::from_rgb(0x1f, 0x66, 0xe6));
+        painter.rect_stroke(
+            rect.shrink(0.5),
+            5.5,
+            Stroke::new(
+                1.0,
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 42),
+            ),
+            egui::StrokeKind::Inside,
+        );
+
+        // (centro x, mecha arriba, cuerpo arriba, cuerpo abajo, mecha abajo, color)
+        let candles = [
+            (
+                6.3,
+                12.6,
+                14.2,
+                16.8,
+                18.2,
+                egui::Color32::from_rgb(0x8f, 0xeb, 0xff),
+            ),
+            (11.0, 9.0, 10.8, 14.2, 15.6, egui::Color32::WHITE),
+            (
+                15.7,
+                4.2,
+                6.2,
+                11.0,
+                12.4,
+                egui::Color32::from_rgb(0xff, 0xd1, 0x66),
+            ),
+        ];
+        for (cx, wick_top, body_top, body_bottom, wick_bottom, color) in candles {
+            painter.line_segment(
+                [at(cx, wick_top), at(cx, wick_bottom)],
+                Stroke::new(1.4, color),
+            );
+            let body = egui::Rect::from_min_max(at(cx - 1.7, body_top), at(cx + 1.7, body_bottom));
+            painter.rect_filled(body, 1.0, color);
+        }
+
+        response
+    }
+
     /// Barra de título personalizada en la parte superior de la ventana: permite
     /// arrastrar y mover la pantalla principal (saliendo automáticamente de
     /// pantalla completa o maximizado bajo el cursor), hacer doble clic para
@@ -2213,8 +2269,8 @@ impl MarketsApp {
 
         ui.horizontal(|ui| {
             ui.set_height(28.0);
-            ui.label(RichText::new("⠿").size(14.0).color(pal.subtle));
-            ui.colored_label(pal.bull, "●");
+            Self::brand_logo_ui(ui);
+            ui.add_space(1.0);
             ui.label(
                 RichText::new("Markets")
                     .strong()

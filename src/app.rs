@@ -2186,14 +2186,14 @@ impl MarketsApp {
         let origin = rect.min;
         let at = |x: f32, y: f32| origin + egui::vec2(x, y);
 
-        // Insignia con un ligero brillo interior.
-        painter.rect_filled(rect, 6.0, egui::Color32::from_rgb(0x1f, 0x66, 0xe6));
+        // Insignia en tonos pastel con un ligero brillo interior.
+        painter.rect_filled(rect, 6.0, egui::Color32::from_rgb(0x86, 0xb0, 0xf0));
         painter.rect_stroke(
             rect.shrink(0.5),
             5.5,
             Stroke::new(
                 1.0,
-                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 42),
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 72),
             ),
             egui::StrokeKind::Inside,
         );
@@ -2206,16 +2206,16 @@ impl MarketsApp {
                 14.2,
                 16.8,
                 18.2,
-                egui::Color32::from_rgb(0x8f, 0xeb, 0xff),
+                egui::Color32::from_rgb(0xb9, 0xf3, 0xe4),
             ),
-            (11.0, 9.0, 10.8, 14.2, 15.6, egui::Color32::WHITE),
+            (11.0, 9.0, 10.8, 14.2, 15.6, egui::Color32::from_rgb(0xff, 0xfb, 0xef)),
             (
                 15.7,
                 4.2,
                 6.2,
                 11.0,
                 12.4,
-                egui::Color32::from_rgb(0xff, 0xd1, 0x66),
+                egui::Color32::from_rgb(0xff, 0xdd, 0xa8),
             ),
         ];
         for (cx, wick_top, body_top, body_bottom, wick_bottom, color) in candles {

@@ -38,8 +38,8 @@ fn sd_round_rect(x: f32, y: f32, cx: f32, cy: f32, hw: f32, hh: f32, radius: f32
 fn app_icon() -> egui::IconData {
     const SIZE: u32 = 64;
     const SAMPLES: u32 = 4;
-    const TOP: [f32; 3] = rgb(0x2e, 0x7b, 0xf6);
-    const BOTTOM: [f32; 3] = rgb(0x16, 0x47, 0xba);
+    const TOP: [f32; 3] = rgb(0x93, 0xbd, 0xf5);
+    const BOTTOM: [f32; 3] = rgb(0x72, 0x9e, 0xe6);
 
     // (centro x, mecha arriba, cuerpo arriba, cuerpo abajo, mecha abajo, color)
     // en el mismo sistema de 22 unidades que el logotipo vectorial.
@@ -50,16 +50,16 @@ fn app_icon() -> egui::IconData {
             14.2,
             16.8,
             18.2,
-            rgb(0x8f, 0xeb, 0xff),
+            rgb(0xb9, 0xf3, 0xe4),
         ),
-        (11.0, 9.0, 10.8, 14.2, 15.6, rgb(255, 255, 255)),
+        (11.0, 9.0, 10.8, 14.2, 15.6, rgb(0xff, 0xfb, 0xef)),
         (
             15.7,
             4.2,
             6.2,
             11.0,
             12.4,
-            rgb(0xff, 0xd1, 0x66),
+            rgb(0xff, 0xdd, 0xa8),
         ),
     ];
 

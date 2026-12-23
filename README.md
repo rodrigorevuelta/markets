@@ -27,13 +27,20 @@ y la gráfica con [`egui_plot`](https://github.com/emilk/egui_plot).
 - **Leyenda con colores**: encima de cada gráfica se muestra el color, el nombre
   y el último valor de cada indicador activo, además de las velas alcistas y
   bajistas y las guías discontinuas.
-- **Pestaña «Cartera»**: registra tus compras indicando símbolo, títulos y fecha
-  de adquisición (con resolución automática del precio de cierre histórico en esa
-  fecha desde Alpaca, o precio de compra y comisión manuales). Calcula el capital
-  invertido, el valor bruto actual y el **valor neto descontando los impuestos en
-  España** (tramos progresivos de la Base del Ahorro del IRPF: 19 %, 21 %, 23 %,
-  27 % y 30 %, con compensación de ganancias y pérdidas, vista por lotes FIFO o
-  agrupada por empresa, tipo de cambio USD → EUR configurable y exportación a CSV).
+- **Pestaña «Cartera» (multidivisa + IRPF España)**: registra tus compras de
+  **acciones/ETF** o **posiciones en divisas** indicando fecha de adquisición y
+  moneda de pago. Calcula el capital invertido, el valor bruto actual, el
+  **efecto divisa** (aplicando automáticamente los tipos de cambio históricos en
+  la fecha de compra frente al tipo de cambio actual del BCE, o un tipo manual),
+  permite visualizar toda la cartera en **cualquier divisa** (`EUR`, `USD`, `GBP`,
+  `CHF`, `JPY`, etc.) y obtiene el **valor neto descontando el IRPF del ahorro en
+  España** (19 %, 21 %, 23 %, 27 % y 30 %, con compensación de ganancias y
+  pérdidas, vista FIFO o agrupada y exportación a CSV).
+- **Pestaña «Divisas»**: comparador interactivo de todas las divisas mundiales
+  publicadas por el BCE (sin necesidad de clave API adicional), con gráfica
+  multidivisa en variación porcentual, índice base 100 o tipo nominal, conversor
+  instantáneo de importes, tabla comparativa completa, matriz de tipos cruzados
+  todas contra todas y exportación a CSV.
 - **Pestaña «Indicadores»**: guía integrada que explica cada indicador (qué es,
   cómo se calcula, cómo interpretarlo y advertencias) usando los mismos colores
   que la gráfica.
@@ -156,9 +163,10 @@ src/
 ├── alpaca.rs     Cliente HTTP de velas y activos, paginación, reintentos y errores.
 ├── model.rs      Tipos de dominio (velas, activos, temporalidad, rango, feed, resumen).
 ├── format.rs     Formato de números y fechas en español.
+├── fx.rs         Pestaña «Divisas»: tipos de cambio del BCE, tipos cruzados y comparador.
 ├── guide.rs      Pestaña de ayuda que explica cada indicador.
 ├── indicators.rs Cálculo de SMA, EMA, Bollinger, VWAP, RSI, MACD, estocástico y ATR.
-├── portfolio.rs  Pestaña «Cartera»: lotes de compra, cotización por fecha e IRPF España.
+├── portfolio.rs  Pestaña «Cartera»: valoración multidivisa, efecto divisa e IRPF España.
 ├── storage.rs    Preferencias persistentes, base de datos de cartera y caché SQLite.
 ├── theme.rs      Paletas de los temas oscuro y claro y estilos de egui.
 ├── chart.rs      Dibujo de velas, volumen, indicadores y paneles con egui_plot.

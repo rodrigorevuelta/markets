@@ -5,6 +5,7 @@
 //! recuerda el tamaño y la posición de la ventana). La caché es una base de
 //! datos SQLite (`cache.db`) en el directorio de datos locales del usuario.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,7 +17,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{AssetInfo, Candle, Feed, RangePreset, Timeframe};
-use crate::portfolio::{DisplayCurrency, NewPortfolioLot, PortfolioConfig, PortfolioLot};
+use crate::news::{NewsArticle, NewsMarket};
+use crate::portfolio::{LotKind, NewPortfolioLot, PortfolioConfig, PortfolioLot};
 use crate::theme::ThemeChoice;
 
 /// Clave con la que `eframe` guarda las preferencias de la aplicación.
@@ -62,7 +64,7 @@ impl Default for IndicatorSettings {
 }
 
 /// Preferencias que se conservan entre ejecuciones.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub symbol: String,
@@ -75,6 +77,13 @@ pub struct Settings {
     pub show_watchlist: bool,
     pub indicators: IndicatorSettings,
     pub theme: ThemeChoice,
+    pub fx_base: String,
+    pub fx_selected: Vec<String>,
+    pub fx_range: RangePreset,
+    /// Escala manual de la interfaz (`None` = automática según la resolución de la pantalla).
+    pub ui_scale: Option<f32>,
+    pub news_market: NewsMarket,
+    pub news_company: String,
 }
 
 impl Default for Settings {
@@ -98,6 +107,19 @@ impl Default for Settings {
             show_watchlist: true,
             indicators: IndicatorSettings::default(),
             theme: ThemeChoice::Dark,
+            fx_base: "EUR".to_string(),
+            fx_selected: vec![
+                "USD".to_string(),
+                "GBP".to_string(),
+                "JPY".to_string(),
+                "CHF".to_string(),
+                "CAD".to_string(),
+                "AUD".to_string(),
+            ],
+            fx_range: RangePreset::Y1,
+            ui_scale: None,
+            news_market: NewsMarket::All,
+            news_company: String::new(),
         }
     }
 }
@@ -121,6 +143,27 @@ impl Settings {
             self.symbol = sym;
         }
         self.watchlist = seen;
+
+        self.fx_base = self.fx_base.trim().to_ascii_uppercase();
+        if self.fx_base.is_empty() {
+            self.fx_base = "EUR".to_string();
+        }
+        let mut fx_seen: Vec<String> = Vec::new();
+        for c in &self.fx_selected {
+            let c = c.trim().to_ascii_uppercase();
+            if !c.is_empty() && c != self.fx_base && !fx_seen.contains(&c) {
+                fx_seen.push(c);
+            }
+        }
+        self.fx_selected = fx_seen;
+        if let Some(scale) = self.ui_scale {
+            if !scale.is_finite() {
+                self.ui_scale = None;
+            } else {
+                self.ui_scale = Some(scale.clamp(0.75, 1.75));
+            }
+        }
+        self.news_company = self.news_company.trim().to_string();
     }
 }
 
@@ -239,6 +282,32 @@ CREATE TABLE IF NOT EXISTS assets_cache (
     fetched_at INTEGER NOT NULL,
     payload    TEXT    NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS fx_rates (
+    date         TEXT NOT NULL,
+    currency     TEXT NOT NULL,
+    rate_per_eur REAL NOT NULL,
+    PRIMARY KEY (date, currency)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS fx_meta (
+    id            INTEGER PRIMARY KEY CHECK (id = 1),
+    covered_from  TEXT    NOT NULL,
+    newest_date   TEXT,
+    last_fetch_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS fx_currencies_cache (
+    id         INTEGER PRIMARY KEY CHECK (id = 1),
+    fetched_at INTEGER NOT NULL,
+    payload    TEXT    NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS news_cache (
+    cache_key  TEXT    PRIMARY KEY,
+    fetched_at INTEGER NOT NULL,
+    payload    TEXT    NOT NULL
+) WITHOUT ROWID;
 ";
 
 /// Abre (y crea si hace falta) la base de datos de la caché.
@@ -443,6 +512,189 @@ pub fn save_assets(fetched_at: DateTime<Utc>, assets: &[AssetInfo]) -> Result<()
     Ok(())
 }
 
+// ------------------------------------------------------------ caché divisas ----
+
+/// Tipos de cambio guardados en caché (`1 EUR = rate_per_eur DIVISA`) y su cobertura.
+#[derive(Debug, Default, Clone)]
+pub struct CachedFx {
+    pub rates_by_date: BTreeMap<NaiveDate, BTreeMap<String, f64>>,
+    pub covered_from: Option<NaiveDate>,
+    pub newest_date: Option<NaiveDate>,
+    pub last_fetch_at: Option<DateTime<Utc>>,
+}
+
+/// Lee de la caché SQLite los tipos de cambio con `date >= from` junto con sus metadatos.
+pub fn load_fx_rates(from: NaiveDate) -> Result<CachedFx> {
+    let conn = open_cache()?;
+    let meta: Option<(String, Option<String>, i64)> = conn
+        .query_row(
+            "SELECT covered_from, newest_date, last_fetch_at FROM fx_meta WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+
+    let (covered_from, newest_date, last_fetch_at) = match meta {
+        Some((cov, new_opt, ts)) => (
+            NaiveDate::parse_from_str(&cov, "%Y-%m-%d").ok(),
+            new_opt.and_then(|s| NaiveDate::parse_from_str(&s, "%Y-%m-%d").ok()),
+            dt_from_ts(ts),
+        ),
+        None => (None, None, None),
+    };
+
+    let from_str = from.format("%Y-%m-%d").to_string();
+    let mut stmt = conn.prepare(
+        "SELECT date, currency, rate_per_eur
+         FROM fx_rates
+         WHERE date >= ?1
+         ORDER BY date ASC",
+    )?;
+    let rows = stmt.query_map(params![from_str], |row| {
+        let d: String = row.get(0)?;
+        let c: String = row.get(1)?;
+        let r: f64 = row.get(2)?;
+        Ok((d, c, r))
+    })?;
+
+    let mut rates_by_date: BTreeMap<NaiveDate, BTreeMap<String, f64>> = BTreeMap::new();
+    for row in rows {
+        let (d_str, code, rate) = row?;
+        if let Ok(d) = NaiveDate::parse_from_str(&d_str, "%Y-%m-%d")
+            && rate.is_finite()
+            && rate > 0.0
+        {
+            let entry = rates_by_date.entry(d).or_default();
+            entry.insert("EUR".to_string(), 1.0);
+            entry.insert(code, rate);
+        }
+    }
+
+    Ok(CachedFx {
+        rates_by_date,
+        covered_from,
+        newest_date,
+        last_fetch_at,
+    })
+}
+
+/// Inserta o actualiza sesiones de tipos de cambio en la caché SQLite.
+pub fn upsert_fx_rates(
+    query_start: NaiveDate,
+    fetched_at: DateTime<Utc>,
+    rates: &BTreeMap<NaiveDate, BTreeMap<String, f64>>,
+) -> Result<()> {
+    let mut conn = open_cache()?;
+    let tx = conn.transaction()?;
+
+    {
+        let mut stmt = tx.prepare(
+            "INSERT INTO fx_rates (date, currency, rate_per_eur)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(date, currency) DO UPDATE SET
+                 rate_per_eur = excluded.rate_per_eur",
+        )?;
+        for (date, map) in rates {
+            let d_str = date.format("%Y-%m-%d").to_string();
+            for (code, &val) in map {
+                if val.is_finite() && val > 0.0 {
+                    stmt.execute(params![d_str, code.trim().to_ascii_uppercase(), val])?;
+                }
+            }
+        }
+    }
+
+    let newest_date: Option<String> =
+        tx.query_row("SELECT MAX(date) FROM fx_rates", [], |row| row.get(0))?;
+    let query_start_str = query_start.format("%Y-%m-%d").to_string();
+
+    tx.execute(
+        "INSERT INTO fx_meta (id, covered_from, newest_date, last_fetch_at)
+         VALUES (1, ?1, ?2, ?3)
+         ON CONFLICT(id) DO UPDATE SET
+             covered_from = MIN(fx_meta.covered_from, excluded.covered_from),
+             newest_date = excluded.newest_date,
+             last_fetch_at = excluded.last_fetch_at",
+        params![query_start_str, newest_date, fetched_at.timestamp()],
+    )?;
+
+    tx.commit()?;
+    Ok(())
+}
+
+/// Catálogo de divisas en caché si tiene menos de `max_age`.
+pub fn load_fx_currencies(max_age: Duration) -> Option<BTreeMap<String, String>> {
+    let conn = open_cache().ok()?;
+    let row: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT fetched_at, payload FROM fx_currencies_cache WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .ok()?;
+    let (fetched_at, payload) = row?;
+    let fetched_at = dt_from_ts(fetched_at)?;
+    if Utc::now().signed_duration_since(fetched_at) > max_age {
+        return None;
+    }
+    serde_json::from_str(&payload).ok()
+}
+
+/// Guarda el catálogo de divisas en la caché SQLite.
+pub fn save_fx_currencies(
+    fetched_at: DateTime<Utc>,
+    currencies: &BTreeMap<String, String>,
+) -> Result<()> {
+    let conn = open_cache()?;
+    let payload = serde_json::to_string(currencies)?;
+    conn.execute(
+        "INSERT INTO fx_currencies_cache (id, fetched_at, payload) VALUES (1, ?1, ?2)
+         ON CONFLICT(id) DO UPDATE SET
+             fetched_at = excluded.fetched_at,
+             payload = excluded.payload",
+        params![fetched_at.timestamp(), payload],
+    )?;
+    Ok(())
+}
+
+// ----------------------------------------------------------- caché noticias ----
+
+/// Carga de `cache.db` los titulares guardados para una combinación `(mercado, compañía)`.
+pub fn load_news_cache(cache_key: &str) -> Option<(Vec<NewsArticle>, DateTime<Utc>)> {
+    let conn = open_cache().ok()?;
+    let row: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT fetched_at, payload FROM news_cache WHERE cache_key = ?1",
+            params![cache_key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .ok()?;
+    let (ts, payload) = row?;
+    let fetched_at = dt_from_ts(ts)?;
+    let articles: Vec<NewsArticle> = serde_json::from_str(&payload).ok()?;
+    Some((articles, fetched_at))
+}
+
+/// Guarda en `cache.db` los titulares descargados de Yahoo Finance.
+pub fn save_news_cache(
+    cache_key: &str,
+    fetched_at: DateTime<Utc>,
+    articles: &[NewsArticle],
+) -> Result<()> {
+    let conn = open_cache()?;
+    let payload = serde_json::to_string(articles)?;
+    conn.execute(
+        "INSERT INTO news_cache (cache_key, fetched_at, payload) VALUES (?1, ?2, ?3)
+         ON CONFLICT(cache_key) DO UPDATE SET
+             fetched_at = excluded.fetched_at,
+             payload = excluded.payload",
+        params![cache_key, fetched_at.timestamp(), payload],
+    )?;
+    Ok(())
+}
+
 // --------------------------------------------------------------- cartera ----
 //
 // Las inversiones del usuario y su configuración fiscal se guardan en una base
@@ -459,6 +711,8 @@ CREATE TABLE IF NOT EXISTS portfolio_lots (
     purchase_date    TEXT    NOT NULL,
     manual_price_usd REAL,
     fee_usd          REAL    NOT NULL DEFAULT 0.0,
+    currency         TEXT    NOT NULL DEFAULT 'USD',
+    kind             TEXT    NOT NULL DEFAULT 'equity',
     created_at       INTEGER NOT NULL
 );
 
@@ -466,9 +720,51 @@ CREATE TABLE IF NOT EXISTS portfolio_config (
     id                     INTEGER PRIMARY KEY CHECK (id = 1),
     usd_to_eur             REAL    NOT NULL,
     other_annual_gains_eur REAL    NOT NULL,
-    display_currency       TEXT    NOT NULL
+    display_currency       TEXT    NOT NULL,
+    use_auto_fx            INTEGER NOT NULL DEFAULT 1,
+    use_historical_fx      INTEGER NOT NULL DEFAULT 1
 );
 ";
+
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name.eq_ignore_ascii_case(column) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn migrate_portfolio_schema(conn: &Connection) -> Result<()> {
+    if !table_has_column(conn, "portfolio_lots", "currency")? {
+        conn.execute(
+            "ALTER TABLE portfolio_lots ADD COLUMN currency TEXT NOT NULL DEFAULT 'USD'",
+            [],
+        )?;
+    }
+    if !table_has_column(conn, "portfolio_lots", "kind")? {
+        conn.execute(
+            "ALTER TABLE portfolio_lots ADD COLUMN kind TEXT NOT NULL DEFAULT 'equity'",
+            [],
+        )?;
+    }
+    if !table_has_column(conn, "portfolio_config", "use_auto_fx")? {
+        conn.execute(
+            "ALTER TABLE portfolio_config ADD COLUMN use_auto_fx INTEGER NOT NULL DEFAULT 1",
+            [],
+        )?;
+    }
+    if !table_has_column(conn, "portfolio_config", "use_historical_fx")? {
+        conn.execute(
+            "ALTER TABLE portfolio_config ADD COLUMN use_historical_fx INTEGER NOT NULL DEFAULT 1",
+            [],
+        )?;
+    }
+    Ok(())
+}
 
 fn open_portfolio_at(db_path: &Path) -> Result<Connection> {
     if let Some(parent) = db_path.parent()
@@ -484,6 +780,7 @@ fn open_portfolio_at(db_path: &Path) -> Result<Connection> {
     let conn = Connection::open(db_path).context("no se pudo abrir la base de datos de cartera")?;
     conn.busy_timeout(StdDuration::from_secs(3))?;
     conn.execute_batch(PORTFOLIO_SCHEMA)?;
+    migrate_portfolio_schema(&conn)?;
     Ok(conn)
 }
 
@@ -500,7 +797,7 @@ pub fn load_portfolio() -> Result<(Vec<PortfolioLot>, PortfolioConfig)> {
 
 fn load_portfolio_conn(conn: &Connection) -> Result<(Vec<PortfolioLot>, PortfolioConfig)> {
     let mut stmt = conn.prepare(
-        "SELECT id, symbol, shares, purchase_date, manual_price_usd, fee_usd
+        "SELECT id, symbol, shares, purchase_date, manual_price_usd, fee_usd, currency, kind
          FROM portfolio_lots
          ORDER BY purchase_date ASC, id ASC",
     )?;
@@ -509,49 +806,82 @@ fn load_portfolio_conn(conn: &Connection) -> Result<(Vec<PortfolioLot>, Portfoli
         let symbol: String = row.get(1)?;
         let shares: f64 = row.get(2)?;
         let date_str: String = row.get(3)?;
-        let manual_price_usd: Option<f64> = row.get(4)?;
-        let fee_usd: f64 = row.get(5)?;
-        Ok((id, symbol, shares, date_str, manual_price_usd, fee_usd))
+        let manual_price: Option<f64> = row.get(4)?;
+        let fee: f64 = row.get(5)?;
+        let currency: String = row.get(6)?;
+        let kind_str: String = row.get(7)?;
+        Ok((
+            id,
+            symbol,
+            shares,
+            date_str,
+            manual_price,
+            fee,
+            currency,
+            kind_str,
+        ))
     })?;
 
     let mut lots = Vec::new();
     for row in rows {
-        let (id, symbol, shares, date_str, manual_price_usd, fee_usd) = row?;
+        let (id, symbol, shares, date_str, manual_price, fee, currency, kind_str) = row?;
         let purchase_date = NaiveDate::parse_from_str(&date_str, "%Y-%m-%d")
             .unwrap_or_else(|_| Utc::now().date_naive());
+        let clean_ccy = {
+            let c = currency.trim().to_ascii_uppercase();
+            if c.is_empty() { "USD".to_string() } else { c }
+        };
         lots.push(PortfolioLot {
             id,
+            kind: LotKind::from_key(&kind_str),
             symbol: symbol.trim().to_ascii_uppercase(),
             shares,
             purchase_date,
-            manual_price_usd,
-            fee_usd,
+            currency: clean_ccy,
+            manual_price_usd: manual_price,
+            fee_usd: fee,
         });
     }
 
-    let cfg_row: Option<(f64, f64, String)> = conn
+    let cfg_row: Option<(f64, f64, String, i64, i64)> = conn
         .query_row(
-            "SELECT usd_to_eur, other_annual_gains_eur, display_currency
+            "SELECT usd_to_eur, other_annual_gains_eur, display_currency, use_auto_fx, use_historical_fx
              FROM portfolio_config WHERE id = 1",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )
         .optional()?;
 
     let config = match cfg_row {
-        Some((usd_to_eur, other_annual_gains_eur, cur)) => PortfolioConfig {
-            usd_to_eur: if usd_to_eur.is_finite() && usd_to_eur > 0.0 {
-                usd_to_eur
-            } else {
-                PortfolioConfig::default().usd_to_eur
-            },
-            other_annual_gains_eur: if other_annual_gains_eur.is_finite() {
-                other_annual_gains_eur
-            } else {
-                0.0
-            },
-            display_currency: DisplayCurrency::from_key(&cur),
-        },
+        Some((usd_to_eur, other_annual_gains_eur, cur, use_auto_fx, use_historical_fx)) => {
+            let disp = {
+                let c = cur.trim().to_ascii_uppercase();
+                if c.is_empty() { "EUR".to_string() } else { c }
+            };
+            PortfolioConfig {
+                usd_to_eur: if usd_to_eur.is_finite() && usd_to_eur > 0.0 {
+                    usd_to_eur
+                } else {
+                    PortfolioConfig::default().usd_to_eur
+                },
+                other_annual_gains_eur: if other_annual_gains_eur.is_finite() {
+                    other_annual_gains_eur
+                } else {
+                    0.0
+                },
+                display_currency: disp,
+                use_auto_fx: use_auto_fx != 0,
+                use_historical_fx: use_historical_fx != 0,
+            }
+        }
         None => PortfolioConfig::default(),
     };
 
@@ -565,26 +895,34 @@ pub fn insert_portfolio_lot(lot: &NewPortfolioLot) -> Result<PortfolioLot> {
 
 fn insert_portfolio_lot_conn(conn: &Connection, lot: &NewPortfolioLot) -> Result<PortfolioLot> {
     let symbol = lot.symbol.trim().to_ascii_uppercase();
+    let currency = {
+        let c = lot.currency.trim().to_ascii_uppercase();
+        if c.is_empty() { "USD".to_string() } else { c }
+    };
     let date_str = lot.purchase_date.format("%Y-%m-%d").to_string();
     conn.execute(
         "INSERT INTO portfolio_lots
-             (symbol, shares, purchase_date, manual_price_usd, fee_usd, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+             (symbol, shares, purchase_date, manual_price_usd, fee_usd, currency, kind, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             symbol,
             lot.shares,
             date_str,
             lot.manual_price_usd,
             lot.fee_usd,
+            currency,
+            lot.kind.key(),
             Utc::now().timestamp(),
         ],
     )?;
     let id = conn.last_insert_rowid();
     Ok(PortfolioLot {
         id,
+        kind: lot.kind,
         symbol,
         shares: lot.shares,
         purchase_date: lot.purchase_date,
+        currency,
         manual_price_usd: lot.manual_price_usd,
         fee_usd: lot.fee_usd,
     })
@@ -601,25 +939,34 @@ fn update_portfolio_lot_conn(
     lot: &NewPortfolioLot,
 ) -> Result<PortfolioLot> {
     let symbol = lot.symbol.trim().to_ascii_uppercase();
+    let currency = {
+        let c = lot.currency.trim().to_ascii_uppercase();
+        if c.is_empty() { "USD".to_string() } else { c }
+    };
     let date_str = lot.purchase_date.format("%Y-%m-%d").to_string();
     conn.execute(
         "UPDATE portfolio_lots
-         SET symbol = ?1, shares = ?2, purchase_date = ?3, manual_price_usd = ?4, fee_usd = ?5
-         WHERE id = ?6",
+         SET symbol = ?1, shares = ?2, purchase_date = ?3, manual_price_usd = ?4, fee_usd = ?5,
+             currency = ?6, kind = ?7
+         WHERE id = ?8",
         params![
             symbol,
             lot.shares,
             date_str,
             lot.manual_price_usd,
             lot.fee_usd,
+            currency,
+            lot.kind.key(),
             id,
         ],
     )?;
     Ok(PortfolioLot {
         id,
+        kind: lot.kind,
         symbol,
         shares: lot.shares,
         purchase_date: lot.purchase_date,
+        currency,
         manual_price_usd: lot.manual_price_usd,
         fee_usd: lot.fee_usd,
     })
@@ -641,17 +988,26 @@ pub fn save_portfolio_config(config: &PortfolioConfig) -> Result<()> {
 }
 
 fn save_portfolio_config_conn(conn: &Connection, config: &PortfolioConfig) -> Result<()> {
+    let disp = {
+        let c = config.display_currency.trim().to_ascii_uppercase();
+        if c.is_empty() { "EUR".to_string() } else { c }
+    };
     conn.execute(
-        "INSERT INTO portfolio_config (id, usd_to_eur, other_annual_gains_eur, display_currency)
-         VALUES (1, ?1, ?2, ?3)
+        "INSERT INTO portfolio_config
+             (id, usd_to_eur, other_annual_gains_eur, display_currency, use_auto_fx, use_historical_fx)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5)
          ON CONFLICT(id) DO UPDATE SET
              usd_to_eur = excluded.usd_to_eur,
              other_annual_gains_eur = excluded.other_annual_gains_eur,
-             display_currency = excluded.display_currency",
+             display_currency = excluded.display_currency,
+             use_auto_fx = excluded.use_auto_fx,
+             use_historical_fx = excluded.use_historical_fx",
         params![
             config.usd_to_eur,
             config.other_annual_gains_eur,
-            config.display_currency.key(),
+            disp,
+            i64::from(config.use_auto_fx),
+            i64::from(config.use_historical_fx),
         ],
     )?;
     Ok(())
@@ -856,32 +1212,87 @@ mod tests {
         assert_eq!(cached.len(), 1);
         assert_eq!(cached[0].name, "Apple Inc.");
 
+        // Caché de divisas (FX) en el mismo cache.db.
+        let fx_date = NaiveDate::from_ymd_opt(2025, 1, 2).unwrap();
+        let mut fx_day = BTreeMap::new();
+        fx_day.insert("USD".to_string(), 1.045);
+        fx_day.insert("GBP".to_string(), 0.831);
+        let mut fx_batch = BTreeMap::new();
+        fx_batch.insert(fx_date, fx_day);
+        upsert_fx_rates(fx_date, Utc::now(), &fx_batch).unwrap();
+        let loaded_fx = load_fx_rates(fx_date).unwrap();
+        assert_eq!(loaded_fx.covered_from, Some(fx_date));
+        assert_eq!(loaded_fx.newest_date, Some(fx_date));
+        assert_eq!(
+            loaded_fx.rates_by_date.get(&fx_date).and_then(|m| m.get("USD")),
+            Some(&1.045)
+        );
+
         let _ = fs::remove_dir_all(&dir);
         // SAFETY: se limpia la variable usada solo por este test.
         unsafe { env::remove_var("MARKETS_CACHE_DIR") };
     }
 
     #[test]
-    fn portfolio_sqlite_crud_and_config_roundtrip() {
+    fn portfolio_sqlite_crud_config_and_legacy_migration() {
         let dir = env::temp_dir().join(format!(
             "markets-portfolio-test-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("portfolio.db");
-        let conn = open_portfolio_at(&db_path).unwrap();
 
-        let (lots, cfg) = load_portfolio_conn(&conn).unwrap();
-        assert!(lots.is_empty());
-        assert_eq!(cfg, PortfolioConfig::default());
+        // Simular una base de datos antigua (sin columnas `currency`, `kind`, `use_auto_fx`, `use_historical_fx`).
+        {
+            let legacy = Connection::open(&db_path).unwrap();
+            legacy
+                .execute_batch(
+                    "CREATE TABLE portfolio_lots (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        symbol TEXT NOT NULL,
+                        shares REAL NOT NULL,
+                        purchase_date TEXT NOT NULL,
+                        manual_price_usd REAL,
+                        fee_usd REAL NOT NULL DEFAULT 0.0,
+                        created_at INTEGER NOT NULL
+                    );
+                    CREATE TABLE portfolio_config (
+                        id INTEGER PRIMARY KEY CHECK (id = 1),
+                        usd_to_eur REAL NOT NULL,
+                        other_annual_gains_eur REAL NOT NULL,
+                        display_currency TEXT NOT NULL
+                    );
+                    INSERT INTO portfolio_lots (symbol, shares, purchase_date, manual_price_usd, fee_usd, created_at)
+                    VALUES ('MSFT', 5.0, '2022-06-15', 250.0, 1.0, 1700000000);
+                    INSERT INTO portfolio_config (id, usd_to_eur, other_annual_gains_eur, display_currency)
+                    VALUES (1, 0.91, 100.0, 'eur');",
+                )
+                .unwrap();
+        }
+
+        // Al abrir con `open_portfolio_at` debe migrar sin perder el lote ni la configuración.
+        let conn = open_portfolio_at(&db_path).unwrap();
+        let (legacy_lots, legacy_cfg) = load_portfolio_conn(&conn).unwrap();
+        assert_eq!(legacy_lots.len(), 1);
+        assert_eq!(legacy_lots[0].symbol, "MSFT");
+        assert_eq!(legacy_lots[0].currency, "USD");
+        assert_eq!(legacy_lots[0].kind, LotKind::Equity);
+        assert_eq!(legacy_cfg.display_currency, "EUR");
+        assert!(legacy_cfg.use_auto_fx);
+        assert!(legacy_cfg.use_historical_fx);
+
+        delete_portfolio_lot_conn(&conn, legacy_lots[0].id).unwrap();
 
         let lot1 = insert_portfolio_lot_conn(
             &conn,
             &NewPortfolioLot {
+                kind: LotKind::Equity,
                 symbol: " nvda ".into(),
                 shares: 15.0,
                 purchase_date: NaiveDate::from_ymd_opt(2024, 5, 10).unwrap(),
-                manual_price_usd: None,
+                currency: "EUR".into(),
+                manual_price_usd: Some(82.0),
                 fee_usd: 1.5,
             },
         )
@@ -889,10 +1300,12 @@ mod tests {
         let lot2 = insert_portfolio_lot_conn(
             &conn,
             &NewPortfolioLot {
-                symbol: "aapl".into(),
-                shares: 10.5,
+                kind: LotKind::Currency,
+                symbol: "gbp".into(),
+                shares: 1_000.0,
                 purchase_date: NaiveDate::from_ymd_opt(2023, 11, 2).unwrap(),
-                manual_price_usd: Some(175.25),
+                currency: "EUR".into(),
+                manual_price_usd: None,
                 fee_usd: 0.0,
             },
         )
@@ -902,10 +1315,11 @@ mod tests {
         let (lots, _) = load_portfolio_conn(&conn).unwrap();
         assert_eq!(lots.len(), 2);
         assert_eq!(lots[0].id, lot2.id);
-        assert_eq!(lots[0].symbol, "AAPL");
-        assert_eq!(lots[0].manual_price_usd, Some(175.25));
+        assert_eq!(lots[0].symbol, "GBP");
+        assert_eq!(lots[0].kind, LotKind::Currency);
         assert_eq!(lots[1].id, lot1.id);
         assert_eq!(lots[1].symbol, "NVDA");
+        assert_eq!(lots[1].currency, "EUR");
         assert_eq!(lots[1].fee_usd, 1.5);
 
         // Actualización de un lote.
@@ -913,9 +1327,11 @@ mod tests {
             &conn,
             lot1.id,
             &NewPortfolioLot {
+                kind: LotKind::Equity,
                 symbol: "NVDA".into(),
                 shares: 20.0,
                 purchase_date: NaiveDate::from_ymd_opt(2024, 5, 12).unwrap(),
+                currency: "USD".into(),
                 manual_price_usd: Some(90.0),
                 fee_usd: 2.0,
             },
@@ -925,13 +1341,16 @@ mod tests {
         let new_cfg = PortfolioConfig {
             usd_to_eur: 0.945,
             other_annual_gains_eur: 2_500.0,
-            display_currency: DisplayCurrency::Usd,
+            display_currency: "GBP".to_string(),
+            use_auto_fx: false,
+            use_historical_fx: true,
         };
         save_portfolio_config_conn(&conn, &new_cfg).unwrap();
 
         let (lots, loaded_cfg) = load_portfolio_conn(&conn).unwrap();
         assert_eq!(loaded_cfg, new_cfg);
         assert_eq!(lots[1].shares, 20.0);
+        assert_eq!(lots[1].currency, "USD");
         assert_eq!(lots[1].manual_price_usd, Some(90.0));
 
         // Borrado de un lote.

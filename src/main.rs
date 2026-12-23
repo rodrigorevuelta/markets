@@ -6,9 +6,11 @@ mod chart;
 mod config;
 mod export;
 mod format;
+mod fx;
 mod guide;
 mod indicators;
 mod model;
+mod news;
 mod portfolio;
 mod storage;
 mod stream;
@@ -24,8 +26,15 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Markets · Cotizaciones")
-            .with_inner_size([1240.0, 800.0])
-            .with_min_inner_size([920.0, 600.0]),
+            .with_decorations(false)
+            .with_fullscreen(true)
+            .with_maximized(true)
+            .with_inner_size([1440.0, 900.0])
+            .with_min_inner_size([840.0, 540.0]),
+        // Desactiva la restauración del tamaño de ventana anterior para que
+        // la aplicación arranque siempre a pantalla completa en cualquier monitor
+        // (las preferencias del usuario se siguen guardando en `eframe::Storage`).
+        persist_window: false,
         ..Default::default()
     };
 

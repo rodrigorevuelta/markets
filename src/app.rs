@@ -7,19 +7,23 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Duration as ChronoDuration, Local, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveDate, Utc};
 use eframe::egui::{self, Align, Layout, RichText, Stroke, Ui};
 
 use crate::alpaca::{AlpacaClient, BarsQuery};
 use crate::chart::{self, ChartMeta};
 use crate::config::Config;
 use crate::export;
-use crate::guide;
 use crate::format::{
     self, fmt_datetime_local, fmt_decimal, fmt_pct, fmt_signed, fmt_volume_compact,
 };
+use crate::fx::{CurrenciesAction, CurrenciesState, FxClient, FxStore};
+use crate::guide;
 use crate::model::{AssetInfo, Candle, Feed, RangePreset, Summary, Timeframe, summarize};
-use crate::portfolio::{PortfolioAction, PortfolioState};
+use crate::news::{
+    NewsAction, NewsArticle, NewsState, YahooNewsClient, build_yahoo_queries, news_cache_key,
+};
+use crate::portfolio::{LotKind, PortfolioAction, PortfolioState};
 use crate::storage::{self, CachedSeries, Settings, clean_symbol};
 use crate::stream::{self, StreamEvent, StreamHandle, StreamStatus};
 use crate::theme::{self, Palette};
@@ -34,11 +38,33 @@ const NOTICE_TTL: Duration = Duration::from_secs(12);
 const PNG_REQUEST_ID: u32 = 0x414c_5041;
 /// Máximo de sugerencias visibles en el buscador.
 const MAX_SUGGESTIONS: usize = 8;
-/// Ancho fijo del botón de cada símbolo en la watchlist (todas las filas iguales).
-const WATCHLIST_BUTTON_WIDTH: f32 = 118.0;
 /// Altura común de todos los controles de la barra de filtros (campos,
 /// desplegables, botones y casillas) para que queden alineados entre sí.
 const TOOLBAR_CONTROL_HEIGHT: f32 = 28.0;
+
+/// Calcula un factor de escala automático según la resolución lógica (sin zoom)
+/// de la ventana/pantalla para que textos, tablas y gráficas se vean proporcionados
+/// tanto en portátiles compactos (1280×720 / 1366×768) como en monitores Full HD, QHD o 4K.
+pub(crate) fn auto_zoom_for_unzoomed_size(unzoomed: egui::Vec2) -> f32 {
+    if !unzoomed.x.is_finite() || !unzoomed.y.is_finite() || unzoomed.x < 300.0 || unzoomed.y < 200.0
+    {
+        return 1.0;
+    }
+    let short_side = unzoomed.y.min(unzoomed.x);
+    let raw = if short_side < 820.0 {
+        // Pantallas compactas o escalado alto del SO (p. ej. 1366×768 o 1080p al 150 % = 720 pt):
+        // compacta ligeramente para que quepan tarjetas, barras y tablas sin recortes.
+        (short_side / 860.0).clamp(0.86, 0.96)
+    } else if short_side <= 1120.0 {
+        // Full HD (1920×1080 / 1920×1200): escala nativa 1.0.
+        1.0
+    } else {
+        // Monitores QHD (1440p) y 4K (2160p) con baja escala del SO: amplía suavemente.
+        (1.0 + (short_side - 1120.0) / 3200.0).clamp(1.0, 1.34)
+    };
+    // Redondear a pasos de 0.02 evita oscilaciones al redimensionar.
+    (raw * 50.0).round() / 50.0
+}
 
 /// Peticiones que hay que hacer a Alpaca para completar una serie en caché.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -125,11 +151,13 @@ fn plan_cache_fetch(
     FetchPlan { older, newer_from }
 }
 
-/// Pestañas principales de la aplicación.
+/// Pestañas principales de la aplicación (con «Cartera» en primer lugar).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MainTab {
-    Chart,
     Portfolio,
+    Chart,
+    Currencies,
+    News,
     Guide,
 }
 
@@ -138,6 +166,21 @@ struct PortfolioFetchUpdate {
     sync_id: u64,
     symbol: String,
     result: Result<Vec<Candle>, String>,
+}
+
+#[derive(Debug)]
+struct FxFetchOutcome {
+    sync_id: u64,
+    rates: Result<BTreeMap<NaiveDate, BTreeMap<String, f64>>, String>,
+    extra_names: Option<BTreeMap<String, String>>,
+}
+
+#[derive(Debug)]
+struct NewsFetchOutcome {
+    sync_id: u64,
+    cache_key: String,
+    fetched_at: DateTime<Utc>,
+    result: Result<Vec<NewsArticle>, String>,
 }
 
 #[derive(Debug)]
@@ -223,6 +266,27 @@ pub struct MarketsApp {
     portfolio_tx: Sender<PortfolioFetchUpdate>,
     portfolio_rx: Receiver<PortfolioFetchUpdate>,
     portfolio_sync_seq: u64,
+
+    // Comparador global de divisas y tipos de cambio (BCE)
+    fx_client: Option<Arc<FxClient>>,
+    fx_store: FxStore,
+    currencies: CurrenciesState,
+    fx_tx: Sender<FxFetchOutcome>,
+    fx_rx: Receiver<FxFetchOutcome>,
+    fx_sync_seq: u64,
+
+    // Noticias financieras de Yahoo Finance con filtro por mercado y compañía
+    news_client: Option<Arc<YahooNewsClient>>,
+    news: NewsState,
+    news_tx: Sender<NewsFetchOutcome>,
+    news_rx: Receiver<NewsFetchOutcome>,
+    news_sync_seq: u64,
+
+    // Estado de ventana, barra de título arrastrable y adaptación de resolución
+    is_fullscreen: bool,
+    is_maximized: bool,
+    enforced_initial_fullscreen: bool,
+    pending_drag_after_restore: bool,
 }
 
 impl MarketsApp {
@@ -231,6 +295,10 @@ impl MarketsApp {
         let (assets_tx, assets_rx) = mpsc::channel();
         let (stream_tx, stream_rx) = mpsc::channel();
         let (portfolio_tx, portfolio_rx) = mpsc::channel();
+        let (fx_tx, fx_rx) = mpsc::channel();
+        let (news_tx, news_rx) = mpsc::channel();
+        let fx_client = FxClient::new().ok().map(Arc::new);
+        let news_client = YahooNewsClient::new().ok().map(Arc::new);
 
         let stored: Option<Settings> = cc
             .storage
@@ -284,6 +352,13 @@ impl MarketsApp {
             spawn_assets_fetch(c.clone(), assets_tx, cc.egui_ctx.clone());
         }
 
+        let currencies = CurrenciesState::new(
+            settings.fx_base.clone(),
+            settings.fx_selected.clone(),
+            settings.fx_range,
+        );
+        let news = NewsState::new(settings.news_market, settings.news_company.clone());
+
         let mut app = Self {
             config,
             setup_error,
@@ -323,7 +398,26 @@ impl MarketsApp {
             portfolio_tx,
             portfolio_rx,
             portfolio_sync_seq: 0,
+            fx_client,
+            fx_store: FxStore::default(),
+            currencies,
+            fx_tx,
+            fx_rx,
+            fx_sync_seq: 0,
+            news_client,
+            news,
+            news_tx,
+            news_rx,
+            news_sync_seq: 0,
+            is_fullscreen: true,
+            is_maximized: false,
+            enforced_initial_fullscreen: false,
+            pending_drag_after_restore: false,
         };
+
+        // Sincronización inicial de divisas y noticias en segundo plano.
+        app.sync_fx_rates(&cc.egui_ctx, None, false);
+        app.sync_news(&cc.egui_ctx, false);
 
         // Carga inicial: lo último que se estaba viendo (o los valores por defecto)
         // y sincronización en segundo plano de los precios de la cartera.
@@ -363,6 +457,11 @@ impl MarketsApp {
         self.settings.feed = self.feed;
         self.settings.auto_refresh = self.auto_refresh;
         self.settings.live = self.live;
+        self.settings.fx_base = self.currencies.base_currency.clone();
+        self.settings.fx_selected = self.currencies.selected.clone();
+        self.settings.fx_range = self.currencies.range;
+        self.settings.news_market = self.news.market;
+        self.settings.news_company = self.news.active_company.clone();
     }
 
     /// Carga las velas de una serie. Pinta al instante lo que ya hay en caché y
@@ -632,12 +731,272 @@ impl MarketsApp {
                 }
             }
         }
+
+        while let Ok(outcome) = self.fx_rx.try_recv() {
+            if let Some(names) = outcome.extra_names {
+                self.fx_store.extra_names = names;
+            }
+            match outcome.rates {
+                Ok(batch) => {
+                    self.fx_store.merge_rates(batch);
+                    self.fx_store.error = None;
+                    if outcome.sync_id == self.fx_sync_seq {
+                        self.fx_store.loading = false;
+                    }
+                }
+                Err(msg) => {
+                    if outcome.sync_id == self.fx_sync_seq {
+                        self.fx_store.loading = false;
+                        self.fx_store.error = Some(msg);
+                    }
+                }
+            }
+        }
+
+        while let Ok(outcome) = self.news_rx.try_recv() {
+            if let Ok(articles) = &outcome.result {
+                self.news
+                    .cache
+                    .insert(outcome.cache_key.clone(), (articles.clone(), outcome.fetched_at));
+            }
+            if outcome.sync_id != self.news_sync_seq {
+                continue;
+            }
+            self.news.loading = false;
+            match outcome.result {
+                Ok(articles) => {
+                    self.news.articles = articles;
+                    self.news.last_updated = Some(outcome.fetched_at.with_timezone(&Local));
+                    self.news.error = None;
+                }
+                Err(msg) => {
+                    self.news.error = Some(msg);
+                }
+            }
+        }
+    }
+
+    /// Lista de símbolos de acciones/ETF en la cartera del usuario (para chips y noticias).
+    fn portfolio_equity_symbols(&self) -> Vec<String> {
+        let mut syms: Vec<String> = Vec::new();
+        for lot in &self.portfolio.lots {
+            if lot.kind == LotKind::Equity && !syms.contains(&lot.symbol) {
+                syms.push(lot.symbol.clone());
+            }
+        }
+        syms
+    }
+
+    /// Consultas de cartera para Yahoo Finance (incluye acciones y pares de divisas en cartera).
+    fn portfolio_news_queries(&self) -> Vec<String> {
+        let mut syms = self.portfolio_equity_symbols();
+        for lot in &self.portfolio.lots {
+            if lot.kind == LotKind::Currency {
+                let pair = if lot.symbol == "EUR" {
+                    "EURUSD=X".to_string()
+                } else {
+                    format!("EUR{}=X", lot.symbol)
+                };
+                if !syms.contains(&pair) {
+                    syms.push(pair);
+                }
+            }
+        }
+        syms
+    }
+
+    /// Descarga en segundo plano las noticias de Yahoo Finance para el mercado y
+    /// compañía seleccionados, mostrando al instante la caché si existe.
+    fn sync_news(&mut self, ctx: &egui::Context, force_refresh: bool) {
+        let port_queries = self.portfolio_news_queries();
+        let key = news_cache_key(self.news.market, &self.news.active_company, &port_queries);
+        let now = Utc::now();
+
+        let cached = self
+            .news
+            .cache
+            .get(&key)
+            .cloned()
+            .or_else(|| storage::load_news_cache(&key));
+
+        if let Some((articles, fetched_at)) = cached {
+            self.news
+                .cache
+                .insert(key.clone(), (articles.clone(), fetched_at));
+            self.news.articles = articles;
+            self.news.last_updated = Some(fetched_at.with_timezone(&Local));
+            if !force_refresh && now.signed_duration_since(fetched_at) < ChronoDuration::minutes(10)
+            {
+                self.news.loading = false;
+                self.news.error = None;
+                return;
+            }
+        }
+
+        let Some(client) = self.news_client.clone() else {
+            self.news.loading = false;
+            return;
+        };
+
+        let queries = build_yahoo_queries(
+            self.news.market,
+            &self.news.active_company,
+            &port_queries,
+            &self.settings.watchlist,
+        );
+
+        self.news_sync_seq += 1;
+        let sync_id = self.news_sync_seq;
+        self.news.loading = true;
+        self.news.error = None;
+
+        let tx = self.news_tx.clone();
+        let ctx_bg = ctx.clone();
+        thread::spawn(move || {
+            let fetched_at = Utc::now();
+            let result = client
+                .fetch_combined_news(&queries)
+                .map_err(|e| format!("{e:#}"));
+            if let Ok(articles) = &result {
+                let _ = storage::save_news_cache(&key, fetched_at, articles);
+            }
+            let _ = tx.send(NewsFetchOutcome {
+                sync_id,
+                cache_key: key,
+                fetched_at,
+                result,
+            });
+            ctx_bg.request_repaint();
+        });
+    }
+
+    /// Sincroniza el histórico diario y los últimos tipos de cambio del BCE (Frankfurter)
+    /// para cubrir tanto el rango elegido en «Divisas» como la compra más antigua en «Cartera».
+    fn sync_fx_rates(
+        &mut self,
+        ctx: &egui::Context,
+        requested_range: Option<RangePreset>,
+        force_refresh: bool,
+    ) {
+        let today = Utc::now().date_naive();
+        let tab_range = requested_range.unwrap_or(self.currencies.range);
+        let tab_start = today - tab_range.duration() - ChronoDuration::days(7);
+        let default_year_start = today - ChronoDuration::days(370);
+        let mut required_start = tab_start.min(default_year_start);
+        if let Some(min_lot_date) = self.portfolio.earliest_purchase_date() {
+            required_start = required_start.min(min_lot_date - ChronoDuration::days(12));
+        }
+        if let Some(euro_launch) = NaiveDate::from_ymd_opt(1999, 1, 4) {
+            required_start = required_start.max(euro_launch);
+        }
+
+        if self.fx_store.extra_names.is_empty()
+            && let Some(cached_names) = storage::load_fx_currencies(ChronoDuration::hours(48))
+        {
+            self.fx_store.extra_names = cached_names;
+        }
+
+        let cached = storage::load_fx_rates(required_start).unwrap_or_default();
+        if !cached.rates_by_date.is_empty() {
+            self.fx_store.merge_rates(cached.rates_by_date);
+        }
+
+        let mut steps: Vec<(NaiveDate, Option<NaiveDate>)> = Vec::new();
+        let mut fetch_latest_too = false;
+        match cached.covered_from {
+            None => {
+                steps.push((required_start, None));
+                fetch_latest_too = true;
+            }
+            Some(covered) => {
+                if required_start < covered {
+                    steps.push((required_start, Some(covered)));
+                }
+                let fresh = !force_refresh
+                    && cached.last_fetch_at.is_some_and(|fetched| {
+                        Utc::now().signed_duration_since(fetched) < ChronoDuration::hours(2)
+                    });
+                if !fresh {
+                    let start = cached.newest_date.unwrap_or(covered).max(covered);
+                    steps.push((start, None));
+                    fetch_latest_too = true;
+                }
+            }
+        }
+
+        let need_catalog = self.fx_store.extra_names.is_empty();
+        let Some(fx_client) = self.fx_client.clone() else {
+            self.fx_store.loading = false;
+            return;
+        };
+        if steps.is_empty() && !need_catalog {
+            self.fx_store.loading = false;
+            return;
+        }
+
+        self.fx_sync_seq += 1;
+        let sync_id = self.fx_sync_seq;
+        self.fx_store.loading = true;
+        self.fx_store.error = None;
+
+        let tx = self.fx_tx.clone();
+        let ctx_bg = ctx.clone();
+        thread::spawn(move || {
+            let extra_names = if need_catalog {
+                match fx_client.fetch_currencies() {
+                    Ok(map) => {
+                        let _ = storage::save_fx_currencies(Utc::now(), &map);
+                        Some(map)
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+
+            let mut all_fetched: BTreeMap<NaiveDate, BTreeMap<String, f64>> = BTreeMap::new();
+            let mut first_error: Option<String> = None;
+
+            for (start, end) in steps {
+                match fx_client.fetch_range(start, end) {
+                    Ok(mut batch) => {
+                        if end.is_none()
+                            && fetch_latest_too
+                            && let Ok((latest_d, latest_map)) = fx_client.fetch_latest()
+                        {
+                            batch.insert(latest_d, latest_map);
+                        }
+                        let _ = storage::upsert_fx_rates(start, Utc::now(), &batch);
+                        for (d, m) in batch {
+                            all_fetched.insert(d, m);
+                        }
+                    }
+                    Err(e) => {
+                        if first_error.is_none() {
+                            first_error = Some(format!("{e:#}"));
+                        }
+                    }
+                }
+            }
+
+            let rates = match first_error {
+                Some(err) if all_fetched.is_empty() => Err(err),
+                _ => Ok(all_fetched),
+            };
+            let _ = tx.send(FxFetchOutcome {
+                sync_id,
+                rates,
+                extra_names,
+            });
+            ctx_bg.request_repaint();
+        });
     }
 
     /// Sincroniza las velas diarias de todos los símbolos de la cartera (desde unos
     /// días antes de la primera compra de cada símbolo hasta hoy) reutilizando la
     /// caché SQLite y pidiendo a Alpaca solo los huecos necesarios.
     fn sync_portfolio_prices(&mut self, ctx: &egui::Context, force_refresh: bool) {
+        self.sync_fx_rates(ctx, None, force_refresh);
         let earliest = self.portfolio.earliest_date_by_symbol();
         self.portfolio
             .series
@@ -957,24 +1316,10 @@ impl MarketsApp {
         ui.horizontal_wrapped(|ui| {
             // Misma altura mínima para todos los widgets interactivos de la fila.
             ui.spacing_mut().interact_size.y = TOOLBAR_CONTROL_HEIGHT;
-            ui.label(
-                RichText::new("Markets")
-                    .strong()
-                    .size(18.0)
-                    .color(pal.heading),
-            );
-            ui.separator();
-            if ui
-                .selectable_label(self.tab == MainTab::Chart, "Gráfica")
-                .on_hover_text("Gráfica de velas e indicadores")
-                .clicked()
-            {
-                self.tab = MainTab::Chart;
-            }
             if ui
                 .selectable_label(self.tab == MainTab::Portfolio, "Cartera")
                 .on_hover_text(
-                    "Tus inversiones, precio según fecha de compra y valor neto tras impuestos en España (IRPF)",
+                    "Tus inversiones, efecto divisa y valor neto tras impuestos en España (IRPF)",
                 )
                 .clicked()
             {
@@ -982,6 +1327,39 @@ impl MarketsApp {
                 if !self.portfolio.is_any_loading() {
                     let ctx = ui.ctx().clone();
                     self.sync_portfolio_prices(&ctx, false);
+                }
+            }
+            if ui
+                .selectable_label(self.tab == MainTab::Chart, "Mercados")
+                .on_hover_text("Cotizaciones de empresas, gráfica de velas japonesas e indicadores")
+                .clicked()
+            {
+                self.tab = MainTab::Chart;
+            }
+            if ui
+                .selectable_label(self.tab == MainTab::Currencies, "Divisas")
+                .on_hover_text(
+                    "Comparador global de todas las divisas, evolución histórica, conversor y matriz cruzada",
+                )
+                .clicked()
+            {
+                self.tab = MainTab::Currencies;
+                if !self.fx_store.loading {
+                    let ctx = ui.ctx().clone();
+                    self.sync_fx_rates(&ctx, None, false);
+                }
+            }
+            if ui
+                .selectable_label(self.tab == MainTab::News, "Noticias")
+                .on_hover_text(
+                    "Noticias en tiempo real de Yahoo Finance filtrables por mercado y compañía",
+                )
+                .clicked()
+            {
+                self.tab = MainTab::News;
+                if !self.news.loading {
+                    let ctx = ui.ctx().clone();
+                    self.sync_news(&ctx, false);
                 }
             }
             if ui
@@ -1153,9 +1531,13 @@ impl MarketsApp {
                 .on_hover_text("Buscar velas nuevas en Alpaca y actualizar la caché")
                 .clicked();
             if refresh_clicked {
+                let ctx = ui.ctx().clone();
                 if self.tab == MainTab::Portfolio {
-                    let ctx = ui.ctx().clone();
                     self.sync_portfolio_prices(&ctx, true);
+                } else if self.tab == MainTab::Currencies {
+                    self.sync_fx_rates(&ctx, None, true);
+                } else if self.tab == MainTab::News {
+                    self.sync_news(&ctx, true);
                 }
                 force_refresh = true;
                 load_now = Some(match &self.data {
@@ -1183,6 +1565,37 @@ impl MarketsApp {
                 // Repinta para aplicar la nueva paleta en el siguiente fotograma.
                 ui.ctx().request_repaint();
             }
+
+            // Selector de escala visual (automática según resolución o ajuste fino manual).
+            let current_zoom = ui.ctx().zoom_factor();
+            let scale_label = match self.settings.ui_scale {
+                None => format!("Escala: Auto ({:.0}%)", current_zoom * 100.0),
+                Some(s) => format!("Escala: {:.0}%", s * 100.0),
+            };
+            ui.menu_button(scale_label, |ui| {
+                if ui
+                    .selectable_label(self.settings.ui_scale.is_none(), "Automática (según pantalla)")
+                    .on_hover_text("Ajustar automáticamente el tamaño de la interfaz a la resolución del monitor")
+                    .clicked()
+                {
+                    self.settings.ui_scale = None;
+                    ui.close();
+                }
+                ui.separator();
+                for pct in [85, 95, 100, 110, 120, 135] {
+                    let val = pct as f32 / 100.0;
+                    let active = self
+                        .settings
+                        .ui_scale
+                        .is_some_and(|s| (s - val).abs() < 0.01);
+                    if ui.selectable_label(active, format!("{pct} %")).clicked() {
+                        self.settings.ui_scale = Some(val);
+                        ui.close();
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Adaptación a la resolución de pantalla (también Ctrl + / Ctrl - / Ctrl 0)");
 
             if self.assets_loading {
                 ui.spinner();
@@ -1377,6 +1790,7 @@ impl MarketsApp {
                             .size(12.0),
                         );
                     }
+                    let btn_w = (ui.available_width() - 30.0).max(96.0);
                     egui::Grid::new("watchlist_rows")
                         .num_columns(2)
                         .spacing([6.0, 5.0])
@@ -1391,7 +1805,7 @@ impl MarketsApp {
                                 });
                                 let clicked = ui
                                     .add_sized(
-                                        [WATCHLIST_BUTTON_WIDTH, 24.0],
+                                        [btn_w, 24.0],
                                         egui::Button::selectable(selected, label),
                                     )
                                     .on_hover_text(
@@ -1698,11 +2112,327 @@ impl MarketsApp {
             self.request_load(&ctx, symbol, timeframe, range, feed, true);
         }
     }
+    fn apply_viewport_and_resolution(&mut self, ctx: &egui::Context) {
+        if !self.enforced_initial_fullscreen {
+            self.enforced_initial_fullscreen = true;
+            self.is_fullscreen = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+        } else {
+            let (fs_opt, max_opt) = ctx.input(|i| {
+                let vp = i.viewport();
+                (vp.fullscreen, vp.maximized)
+            });
+            if let Some(fs) = fs_opt {
+                self.is_fullscreen = fs;
+            }
+            if let Some(max) = max_opt {
+                self.is_maximized = max;
+            }
+        }
+
+        // Si en el fotograma anterior se salió de pantalla completa al arrastrar
+        // la barra de título y el botón izquierdo sigue pulsado, reenviamos `StartDrag`
+        // para que el gestor de ventanas del SO tome el arrastre sin soltar el ratón.
+        if self.pending_drag_after_restore {
+            self.pending_drag_after_restore = false;
+            if ctx.input(|i| i.pointer.primary_down()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+        }
+
+        // Atajos globales: F11 para pantalla completa y Ctrl + / Ctrl - / Ctrl 0 para escala.
+        let (toggle_fs, zoom_in, zoom_out, zoom_reset) = ctx.input(|i| {
+            let fs = i.key_pressed(egui::Key::F11);
+            let cmd = i.modifiers.command || i.modifiers.ctrl;
+            let zin = cmd && (i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals));
+            let zout = cmd && i.key_pressed(egui::Key::Minus);
+            let zrst = cmd && i.key_pressed(egui::Key::Num0);
+            (fs, zin, zout, zrst)
+        });
+        if toggle_fs {
+            self.is_fullscreen = !self.is_fullscreen;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.is_fullscreen));
+        }
+        if zoom_reset {
+            self.settings.ui_scale = None;
+        } else if zoom_in {
+            let base = self.settings.ui_scale.unwrap_or_else(|| ctx.zoom_factor());
+            self.settings.ui_scale = Some((base + 0.05).clamp(0.75, 1.75));
+        } else if zoom_out {
+            let base = self.settings.ui_scale.unwrap_or_else(|| ctx.zoom_factor());
+            self.settings.ui_scale = Some((base - 0.05).clamp(0.75, 1.75));
+        }
+
+        // `content_rect * zoom_factor` es el tamaño lógico invariante al zoom actual.
+        let unzoomed_size = ctx.content_rect().size() * ctx.zoom_factor();
+        let target_zoom = self
+            .settings
+            .ui_scale
+            .unwrap_or_else(|| auto_zoom_for_unzoomed_size(unzoomed_size));
+        if (ctx.zoom_factor() - target_zoom).abs() > 0.008 {
+            ctx.set_zoom_factor(target_zoom);
+        }
+    }
+
+    /// Barra de título personalizada en la parte superior de la ventana: permite
+    /// arrastrar y mover la pantalla principal (saliendo automáticamente de
+    /// pantalla completa o maximizado bajo el cursor), hacer doble clic para
+    /// maximizar/restaurar y usar los botones de minimizar, ventana, pantalla
+    /// completa y cerrar.
+    fn titlebar_ui(&mut self, ui: &mut Ui) {
+        let pal = self.palette();
+        let ctx = ui.ctx().clone();
+        let bar_rect = ui.max_rect();
+
+        let tab_subtitle = match self.tab {
+            MainTab::Portfolio => format!(
+                "Cartera · Valoración en {}",
+                self.portfolio.config.display_currency
+            ),
+            MainTab::Chart => {
+                let sym = self
+                    .data
+                    .as_ref()
+                    .map(|d| d.symbol.as_str())
+                    .unwrap_or(self.symbol_input.trim());
+                if sym.is_empty() {
+                    "Mercados".to_string()
+                } else {
+                    format!("Mercados · {}", sym.to_ascii_uppercase())
+                }
+            }
+            MainTab::Currencies => format!(
+                "Divisas · Base {}",
+                self.currencies.base_currency
+            ),
+            MainTab::News => self.news.subtitle(),
+            MainTab::Guide => "Guía de indicadores".to_string(),
+        };
+
+        let mut buttons_left_x = bar_rect.right();
+
+        ui.horizontal(|ui| {
+            ui.set_height(28.0);
+            ui.label(RichText::new("⠿").size(14.0).color(pal.subtle));
+            ui.colored_label(pal.bull, "●");
+            ui.label(
+                RichText::new("Markets")
+                    .strong()
+                    .size(14.5)
+                    .color(pal.heading),
+            );
+            ui.label(
+                RichText::new(format!("—  {tab_subtitle}"))
+                    .size(12.5)
+                    .color(pal.muted),
+            );
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let btn_size = egui::vec2(30.0, 24.0);
+
+                // Cerrar (✕)
+                let close_resp = ui
+                    .add_sized(
+                        btn_size,
+                        egui::Button::new(RichText::new("✕").size(13.0).color(pal.bear)),
+                    )
+                    .on_hover_text("Cerrar aplicación");
+                if close_resp.clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+
+                // Pantalla completa (⛶ / F11)
+                let fs_tip = if self.is_fullscreen {
+                    "Salir de pantalla completa (F11)"
+                } else {
+                    "Pantalla completa (F11)"
+                };
+                let fs_resp = ui
+                    .add_sized(
+                        btn_size,
+                        egui::Button::selectable(
+                            self.is_fullscreen,
+                            RichText::new("⛶").size(13.5),
+                        ),
+                    )
+                    .on_hover_text(fs_tip);
+                if fs_resp.clicked() {
+                    self.is_fullscreen = !self.is_fullscreen;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.is_fullscreen));
+                }
+
+                // Maximizar / Restaurar ventana flotante (❐ / □)
+                let is_full_or_max = self.is_fullscreen || self.is_maximized;
+                let max_icon = if is_full_or_max { "❐" } else { "□" };
+                let max_tip = if self.is_fullscreen {
+                    "Restaurar a ventana móvil"
+                } else if self.is_maximized {
+                    "Restaurar tamaño de ventana"
+                } else {
+                    "Maximizar ventana"
+                };
+                let max_resp = ui
+                    .add_sized(btn_size, egui::Button::new(RichText::new(max_icon).size(13.0)))
+                    .on_hover_text(max_tip);
+                if max_resp.clicked() {
+                    if self.is_fullscreen {
+                        self.restore_to_floating_window(&ctx, None);
+                    } else {
+                        self.is_maximized = !self.is_maximized;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(self.is_maximized));
+                    }
+                }
+
+                // Minimizar (—)
+                let min_resp = ui
+                    .add_sized(btn_size, egui::Button::new(RichText::new("—").size(13.0)))
+                    .on_hover_text("Minimizar ventana");
+                if min_resp.clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+
+                buttons_left_x = min_resp.rect.left() - 6.0;
+            });
+        });
+
+        // Zona arrastrable: toda la barra de título salvo los botones de control de la derecha.
+        let drag_rect = egui::Rect::from_min_max(
+            bar_rect.min,
+            egui::pos2(buttons_left_x.max(bar_rect.left() + 80.0), bar_rect.max.y),
+        );
+        let drag_resp = ui
+            .interact(
+                drag_rect,
+                egui::Id::new("markets_custom_titlebar_drag"),
+                egui::Sense::click_and_drag(),
+            )
+            .on_hover_text("Arrastra para mover la ventana · Doble clic para maximizar o restaurar");
+
+        if drag_resp.hovered() {
+            ctx.set_cursor_icon(if drag_resp.is_pointer_button_down_on() {
+                egui::CursorIcon::Grabbing
+            } else {
+                egui::CursorIcon::Grab
+            });
+        }
+
+        if drag_resp.double_clicked() {
+            if self.is_fullscreen {
+                self.restore_to_floating_window(&ctx, None);
+            } else {
+                self.is_maximized = !self.is_maximized;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(self.is_maximized));
+            }
+        } else if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+            let pointer_pos = ctx.input(|i| i.pointer.interact_pos());
+            if self.is_fullscreen {
+                self.restore_to_floating_window(&ctx, pointer_pos);
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                self.pending_drag_after_restore = true;
+                ctx.request_repaint();
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+        }
+    }
+
+    /// Sale de pantalla completa a una ventana flotante proporcionada, anclándola
+    /// bajo el puntero del ratón si se inició mediante un arrastre.
+    fn restore_to_floating_window(
+        &mut self,
+        ctx: &egui::Context,
+        pointer_in_window: Option<egui::Pos2>,
+    ) {
+        let content = ctx.content_rect();
+        let cur_w = content.width().max(960.0);
+        let cur_h = content.height().max(620.0);
+        let new_w = (cur_w * 0.80).clamp(960.0, 1600.0);
+        let new_h = (cur_h * 0.82).clamp(620.0, 1000.0);
+
+        self.is_fullscreen = false;
+        self.is_maximized = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(new_w, new_h)));
+
+        let outer_min = ctx
+            .input(|i| i.viewport().outer_rect)
+            .map(|r| r.min)
+            .unwrap_or(egui::Pos2::ZERO);
+
+        let target_outer = if let Some(ptr) = pointer_in_window {
+            let ratio_x = (ptr.x / cur_w).clamp(0.12, 0.88);
+            egui::pos2(
+                outer_min.x + ptr.x - new_w * ratio_x,
+                (outer_min.y + ptr.y - 16.0).max(outer_min.y),
+            )
+        } else {
+            egui::pos2(
+                outer_min.x + (cur_w - new_w) * 0.5,
+                outer_min.y + (cur_h - new_h) * 0.5,
+            )
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(target_outer));
+    }
+
+    /// Bordes interactivos de redimensionado cuando la ventana sin marco nativo
+    /// está en modo flotante (ni pantalla completa ni maximizada).
+    fn resize_borders_ui(&self, ctx: &egui::Context) {
+        if self.is_fullscreen || self.is_maximized {
+            return;
+        }
+        let rect = ctx.content_rect();
+        let border = 5.0;
+        let corner = 12.0;
+
+        let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
+            return;
+        };
+
+        let left = pos.x <= rect.left() + border;
+        let right = pos.x >= rect.right() - border;
+        let top = pos.y <= rect.top() + border;
+        let bottom = pos.y >= rect.bottom() - border;
+        if !(left || right || top || bottom) {
+            return;
+        }
+
+        let near_left_corner = pos.x <= rect.left() + corner;
+        let near_right_corner = pos.x >= rect.right() - corner;
+        let near_top_corner = pos.y <= rect.top() + corner;
+        let near_bottom_corner = pos.y >= rect.bottom() - corner;
+
+        use egui::viewport::ResizeDirection;
+        let (dir, icon) = if (top && near_left_corner) || (left && near_top_corner) {
+            (ResizeDirection::NorthWest, egui::CursorIcon::ResizeNwSe)
+        } else if (top && near_right_corner) || (right && near_top_corner) {
+            (ResizeDirection::NorthEast, egui::CursorIcon::ResizeNeSw)
+        } else if (bottom && near_left_corner) || (left && near_bottom_corner) {
+            (ResizeDirection::SouthWest, egui::CursorIcon::ResizeNeSw)
+        } else if (bottom && near_right_corner) || (right && near_bottom_corner) {
+            (ResizeDirection::SouthEast, egui::CursorIcon::ResizeNwSe)
+        } else if left {
+            (ResizeDirection::West, egui::CursorIcon::ResizeHorizontal)
+        } else if right {
+            (ResizeDirection::East, egui::CursorIcon::ResizeHorizontal)
+        } else if top {
+            (ResizeDirection::North, egui::CursorIcon::ResizeVertical)
+        } else {
+            (ResizeDirection::South, egui::CursorIcon::ResizeVertical)
+        };
+
+        ctx.set_cursor_icon(icon);
+        if ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+        }
+    }
 }
 
 impl eframe::App for MarketsApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.apply_viewport_and_resolution(&ctx);
         let pal = self.palette();
         self.handle_screenshot_events(&ctx);
         self.poll_results();
@@ -1710,15 +2440,39 @@ impl eframe::App for MarketsApp {
         self.tick_live(&ctx);
         self.expire_notice();
 
+        let viewport_size = ctx.content_rect().size();
+        let h_pad: i8 = if viewport_size.x < 1220.0 {
+            10
+        } else if viewport_size.x >= 1850.0 {
+            24
+        } else {
+            16
+        };
+        let v_pad: i8 = if viewport_size.y < 760.0 { 8 } else { 12 };
+
+        let titlebar_bg = if ui.visuals().dark_mode {
+            pal.input_bg
+        } else {
+            pal.faint_bg
+        };
+        egui::Panel::top("titlebar")
+            .resizable(false)
+            .exact_size(34.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(titlebar_bg)
+                    .stroke(Stroke::new(1.0, pal.border))
+                    .inner_margin(egui::Margin::symmetric(12, 3)),
+            )
+            .show(ui, |ui| self.titlebar_ui(ui));
+
         if self.setup_error.is_none() {
             egui::Panel::top("toolbar")
-                // Altura inicial orientativa para dos filas (el panel se ajusta al
-                // contenido en el siguiente fotograma).
                 .default_size(92.0)
                 .frame(
                     egui::Frame::NONE
                         .fill(pal.panel)
-                        .inner_margin(egui::Margin::symmetric(16, 10)),
+                        .inner_margin(egui::Margin::symmetric(h_pad, v_pad.min(10))),
                 )
                 .show(ui, |ui| self.toolbar_ui(ui));
         }
@@ -1729,20 +2483,22 @@ impl eframe::App for MarketsApp {
                 .frame(
                     egui::Frame::NONE
                         .fill(pal.panel)
-                        .inner_margin(egui::Margin::symmetric(16, 6)),
+                        .inner_margin(egui::Margin::symmetric(h_pad, 6)),
                 )
                 .show(ui, |ui| self.status_ui(ui));
         }
 
         if self.settings.show_watchlist && self.setup_error.is_none() && self.tab == MainTab::Chart
         {
+            let default_wl_width = (viewport_size.x * 0.13).clamp(166.0, 244.0);
             egui::Panel::left("watchlist")
-                .resizable(false)
-                .exact_size(182.0)
+                .resizable(true)
+                .default_size(default_wl_width)
+                .size_range(148.0..=320.0)
                 .frame(
                     egui::Frame::NONE
                         .fill(pal.panel)
-                        .inner_margin(egui::Margin::symmetric(12, 12)),
+                        .inner_margin(egui::Margin::symmetric(12, v_pad)),
                 )
                 .show(ui, |ui| self.watchlist_ui(ui));
         }
@@ -1751,7 +2507,7 @@ impl eframe::App for MarketsApp {
             .frame(
                 egui::Frame::NONE
                     .fill(pal.bg)
-                    .inner_margin(egui::Margin::symmetric(16, 12)),
+                    .inner_margin(egui::Margin::symmetric(h_pad, v_pad)),
             )
             .show(ui, |ui| match self.tab {
                 MainTab::Chart => self.central_ui(ui),
@@ -1772,6 +2528,7 @@ impl eframe::App for MarketsApp {
                             self.assets.as_deref(),
                             active_sym.as_deref(),
                             &live_prices,
+                            &self.fx_store,
                         );
                         if let Some(act) = act {
                             match act {
@@ -1787,12 +2544,73 @@ impl eframe::App for MarketsApp {
                                         false,
                                     );
                                 }
+                                PortfolioAction::OpenCurrencies => {
+                                    self.tab = MainTab::Currencies;
+                                    if !self.fx_store.loading {
+                                        self.sync_fx_rates(&ctx, None, false);
+                                    }
+                                }
                                 PortfolioAction::SyncPrices { force_refresh } => {
                                     self.sync_portfolio_prices(&ctx, force_refresh);
                                 }
                                 PortfolioAction::Notice(msg) => {
                                     self.notice = Some((msg, Instant::now()));
                                 }
+                            }
+                        }
+                    }
+                }
+                MainTab::Currencies => {
+                    self.notice_banner_ui(ui);
+                    if let Some(act) = self.currencies.show(ui, pal, &self.fx_store) {
+                        match act {
+                            CurrenciesAction::EnsureRange {
+                                range,
+                                force_refresh,
+                            } => {
+                                self.sync_fx_rates(&ctx, Some(range), force_refresh);
+                            }
+                            CurrenciesAction::AddCurrencyToPortfolio(code) => {
+                                self.portfolio.prefill_currency_lot(&code);
+                                self.tab = MainTab::Portfolio;
+                            }
+                            CurrenciesAction::Notice(msg) => {
+                                self.notice = Some((msg, Instant::now()));
+                            }
+                        }
+                    }
+                }
+                MainTab::News => {
+                    self.notice_banner_ui(ui);
+                    let port_syms = self.portfolio_equity_symbols();
+                    let active_sym = self
+                        .data
+                        .as_ref()
+                        .map(|d| d.symbol.clone())
+                        .or_else(|| clean_symbol(&self.symbol_input));
+                    if let Some(act) = self.news.show(
+                        ui,
+                        pal,
+                        self.assets.as_deref(),
+                        &port_syms,
+                        &self.settings.watchlist,
+                        active_sym.as_deref(),
+                    ) {
+                        match act {
+                            NewsAction::Refresh { force } => {
+                                self.sync_news(&ctx, force);
+                            }
+                            NewsAction::OpenInMarkets(sym) => {
+                                self.tab = MainTab::Chart;
+                                self.symbol_input = sym.clone();
+                                self.request_load(
+                                    &ctx,
+                                    sym,
+                                    self.timeframe,
+                                    self.range,
+                                    self.feed,
+                                    false,
+                                );
                             }
                         }
                     }
@@ -1807,7 +2625,11 @@ impl eframe::App for MarketsApp {
             });
 
         // Mantiene el texto nítido y la interfaz viva mientras se está cargando.
-        if self.loading || self.portfolio.is_any_loading() {
+        if self.loading
+            || self.portfolio.is_any_loading()
+            || self.fx_store.loading
+            || self.news.loading
+        {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
         // Los avisos de éxito caducan solos: hay que repintar para ocultarlos.
@@ -1815,6 +2637,7 @@ impl eframe::App for MarketsApp {
             let left = NOTICE_TTL.saturating_sub(at.elapsed());
             ctx.request_repaint_after(left.max(Duration::from_millis(200)));
         }
+        self.resize_borders_ui(&ctx);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -2196,5 +3019,23 @@ mod tests {
         let plan = plan_cache_fetch(covered, &cached, Timeframe::Min1, false, later);
         assert_eq!(plan.older, None);
         assert_eq!(plan.newer_from, Some(dt("2025-05-31T23:58:50Z")));
+    }
+
+    #[test]
+    fn auto_zoom_adapts_smoothly_to_screen_resolutions() {
+        // Portátil compacto 1366×768 -> ligeramente menor que 1.0 para que quepa todo sin recortes.
+        let compact = auto_zoom_for_unzoomed_size(egui::vec2(1366.0, 768.0));
+        assert!((0.86..1.0).contains(&compact));
+
+        // Full HD 1920×1080 -> escala nativa 1.0.
+        let fhd = auto_zoom_for_unzoomed_size(egui::vec2(1920.0, 1080.0));
+        assert!((fhd - 1.0).abs() < 1e-6);
+
+        // QHD 2560×1440 y 4K 3840×2160 -> amplían progresivamente.
+        let qhd = auto_zoom_for_unzoomed_size(egui::vec2(2560.0, 1440.0));
+        let uhd = auto_zoom_for_unzoomed_size(egui::vec2(3840.0, 2160.0));
+        assert!(qhd > fhd);
+        assert!(uhd > qhd);
+        assert!(uhd <= 1.35);
     }
 }

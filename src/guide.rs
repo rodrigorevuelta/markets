@@ -215,21 +215,38 @@ pub fn show(ui: &mut Ui, pal: &Palette) {
             legend_help_card(ui, pal);
             ui.add_space(12.0);
 
-            let mut last_category = "";
-            for doc in DOCS {
-                if doc.category != last_category {
-                    last_category = doc.category;
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new(doc.category)
-                            .strong()
-                            .size(14.0)
-                            .color(pal.muted),
-                    );
-                    ui.add_space(4.0);
+            let two_cols = ui.available_width() >= 1320.0;
+            let mut idx = 0usize;
+            while idx < DOCS.len() {
+                let category = DOCS[idx].category;
+                let start = idx;
+                while idx < DOCS.len() && DOCS[idx].category == category {
+                    idx += 1;
                 }
-                doc_card(ui, doc, pal);
-                ui.add_space(10.0);
+                let group = &DOCS[start..idx];
+
+                ui.add_space(8.0);
+                ui.label(RichText::new(category).strong().size(14.0).color(pal.muted));
+                ui.add_space(4.0);
+
+                if two_cols && group.len() >= 2 {
+                    for pair in group.chunks(2) {
+                        if pair.len() == 2 {
+                            ui.columns(2, |cols| {
+                                doc_card(&mut cols[0], &pair[0], pal);
+                                doc_card(&mut cols[1], &pair[1], pal);
+                            });
+                        } else {
+                            doc_card(ui, &pair[0], pal);
+                        }
+                        ui.add_space(10.0);
+                    }
+                } else {
+                    for doc in group {
+                        doc_card(ui, doc, pal);
+                        ui.add_space(10.0);
+                    }
+                }
             }
 
             ui.add_space(6.0);
@@ -246,6 +263,7 @@ pub fn show(ui: &mut Ui, pal: &Palette) {
 
 fn legend_help_card(ui: &mut Ui, pal: &Palette) {
     card_frame(pal).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
         ui.label(
             RichText::new("Cómo leer la leyenda y la gráfica")
                 .strong()
@@ -297,6 +315,7 @@ fn legend_help_card(ui: &mut Ui, pal: &Palette) {
 
 fn doc_card(ui: &mut Ui, doc: &Doc, pal: &Palette) {
     card_frame(pal).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
             for b in doc.badges {
                 badge(ui, *b, pal);

@@ -230,10 +230,10 @@ pub fn show(
     let (volume_h, panel_h) = if extras == 0 {
         ((usable_h * 0.24).max(70.0), 0.0)
     } else {
-        let volume = (usable_h * 0.13).clamp(48.0, 100.0);
-        // Reparte como máximo el 60 % de la altura entre los paneles auxiliares
-        // para que la gráfica de precios siempre conserve sitio.
-        let panel = ((usable_h * 0.60) / extras as f32).clamp(48.0, 120.0);
+        let volume = (usable_h * 0.14).clamp(48.0, (usable_h * 0.20).max(110.0));
+        // Reparte proporcionalmente la altura disponible en pantallas grandes
+        // sin aplastar la gráfica principal en pantallas compactas.
+        let panel = ((usable_h * 0.56) / extras as f32).clamp(48.0, (usable_h * 0.26).max(135.0));
         (volume, panel)
     };
     let price_h = (usable_h - volume_h - panel_h * extras as f32).max(140.0);

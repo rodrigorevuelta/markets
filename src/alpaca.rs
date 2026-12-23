@@ -42,9 +42,12 @@ pub struct AlpacaClient {
 pub struct BarsQuery<'a> {
     pub symbol: &'a str,
     pub timeframe: Timeframe,
-    /// Inicio del rango (UTC). El final se omite para que Alpaca devuelva
-    /// hasta el dato más reciente permitido por la suscripción.
+    /// Inicio del rango (UTC).
     pub start: DateTime<Utc>,
+    /// Final opcional (UTC). Se omite para que Alpaca devuelva hasta el dato
+    /// más reciente permitido por la suscripción; se usa para pedir solo un
+    /// hueco anterior de la caché.
+    pub end: Option<DateTime<Utc>>,
     pub feed: Feed,
     /// `raw`, `split`, `dividend` o `all`.
     pub adjustment: &'a str,
@@ -124,6 +127,9 @@ impl AlpacaClient {
                 ("adjustment", query.adjustment.to_string()),
                 ("sort", "asc".to_string()),
             ];
+            if let Some(end) = query.end {
+                params.push(("end", end.to_rfc3339_opts(SecondsFormat::Secs, true)));
+            }
             if let Some(feed) = query.feed.api_value() {
                 params.push(("feed", feed.to_string()));
             }
@@ -361,6 +367,7 @@ mod tests {
             symbol,
             timeframe: Timeframe::Day1,
             start: "2025-01-01T00:00:00Z".parse().unwrap(),
+            end: None,
             feed,
             adjustment: "split",
         }
@@ -408,6 +415,20 @@ mod tests {
         assert!(candles.is_empty());
         let request = requests.recv().unwrap().to_ascii_lowercase();
         assert!(request.contains("feed=sip"));
+    }
+
+    #[test]
+    fn fetch_bars_sends_end_when_an_older_gap_is_requested() {
+        let body = r#"{"bars":[],"symbol":"AAPL","next_page_token":null}"#;
+        let (base_url, requests) = mock_server(vec![(200, body)]);
+        let client = AlpacaClient::new("k", "s", base_url).unwrap();
+        let mut query = test_query("AAPL", Feed::Auto);
+        query.end = Some("2025-01-15T00:00:00Z".parse().unwrap());
+
+        assert!(client.fetch_bars(&query).unwrap().is_empty());
+        let request = requests.recv().unwrap().to_ascii_lowercase();
+        assert!(request.contains("start=2025-01-01t00%3a00%3a00z"));
+        assert!(request.contains("end=2025-01-15t00%3a00%3a00z"));
     }
 
     #[test]

@@ -20,30 +20,8 @@ use crate::format::{
 use crate::indicators::{self, MacdSeries};
 use crate::model::{Candle, Timeframe};
 use crate::storage::IndicatorSettings;
+use crate::theme::{self, Palette};
 
-/// Color de las velas alcistas (cierre >= apertura).
-pub const BULL: Color32 = Color32::from_rgb(0x26, 0xa6, 0x9a);
-/// Color de las velas bajistas (cierre < apertura).
-pub const BEAR: Color32 = Color32::from_rgb(0xef, 0x53, 0x50);
-
-// Colores de cada indicador. Son públicos para que la leyenda y la pestaña de
-// ayuda usen exactamente los mismos colores que la gráfica.
-pub const SMA20_COLOR: Color32 = Color32::from_rgb(0xf5, 0xc5, 0x42);
-pub const SMA50_COLOR: Color32 = Color32::from_rgb(0x42, 0xa5, 0xf5);
-pub const SMA200_COLOR: Color32 = Color32::from_rgb(0xab, 0x47, 0xbc);
-pub const EMA20_COLOR: Color32 = Color32::from_rgb(0xff, 0x98, 0x00);
-pub const EMA50_COLOR: Color32 = Color32::from_rgb(0xec, 0x40, 0x7a);
-pub const BOLLINGER_COLOR: Color32 = Color32::from_rgb(0x90, 0xca, 0xf9);
-pub const VWAP_COLOR: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
-pub const VOLUME_MA_COLOR: Color32 = Color32::from_rgb(0xff, 0xb7, 0x4d);
-pub const RSI_COLOR: Color32 = Color32::from_rgb(0xb3, 0x88, 0xff);
-pub const MACD_COLOR: Color32 = Color32::from_rgb(0x42, 0xa5, 0xf5);
-pub const SIGNAL_COLOR: Color32 = Color32::from_rgb(0xff, 0xb7, 0x4d);
-pub const STOCH_K_COLOR: Color32 = Color32::from_rgb(0xff, 0x70, 0x43);
-pub const STOCH_D_COLOR: Color32 = Color32::from_rgb(0x29, 0xb6, 0xf6);
-pub const ATR_COLOR: Color32 = Color32::from_rgb(0x4d, 0xd0, 0xe1);
-pub const GUIDE_COLOR: Color32 = Color32::from_rgb(0x4a, 0x55, 0x6e);
-const LEGEND_VALUE_COLOR: Color32 = Color32::from_rgb(0x9a, 0xa3, 0xb8);
 const LEGEND_SWATCH_SIZE: egui::Vec2 = egui::vec2(18.0, 10.0);
 /// Altura reservada para la fila de leyenda de cada gráfica.
 const LEGEND_HEIGHT: f32 = 26.0;
@@ -53,9 +31,6 @@ const WICK_WIDTH: f64 = 0.12;
 /// Misma anchura que el cuerpo para que el eje X automático coincida en ambas gráficas.
 const VOLUME_WIDTH: f64 = BODY_WIDTH;
 
-const CHART_BG: Color32 = Color32::from_rgb(0x0f, 0x13, 0x1c);
-const GRID_COLOR: Color32 = Color32::from_rgb(0x1f, 0x25, 0x35);
-const CURSOR_COLOR: Color32 = Color32::from_rgb(0x6b, 0x77, 0x8f);
 /// Ancho mínimo (en puntos) del eje Y; igual en todas las gráficas para que las
 /// líneas verticales de la rejilla queden alineadas.
 const AXIS_MIN_WIDTH: f32 = 92.0;
@@ -215,8 +190,9 @@ pub fn show(
         return;
     }
     let n = candles.len();
-    // `Plot` pinta su fondo con `extreme_bg_color`; lo oscurecemos solo dentro de la gráfica.
-    ui.visuals_mut().extreme_bg_color = CHART_BG;
+    let pal = theme::palette_for_ui(ui);
+    // `Plot` pinta su fondo con `extreme_bg_color`; usamos el fondo del gráfico del tema.
+    ui.visuals_mut().extreme_bg_color = pal.chart_bg;
 
     let scale = PriceScale::new(settings.log_scale);
 
@@ -282,7 +258,7 @@ pub fn show(
     // Velas: cada una se dibuja con dos barras (mecha fina + cuerpo ancho).
     let mut candle_bars: Vec<Bar> = Vec::with_capacity(n * 2);
     for (i, c) in candles.iter().enumerate() {
-        let color = if c.c >= c.o { BULL } else { BEAR };
+        let color = if c.c >= c.o { pal.bull } else { pal.bear };
         let hi = scale.to_plot(c.h.max(c.o).max(c.c));
         let lo = scale.to_plot(c.l.min(c.o).min(c.c));
         let body_lo = scale.to_plot(c.o.min(c.c));
@@ -309,7 +285,7 @@ pub fn show(
         .iter()
         .enumerate()
         .map(|(i, c)| {
-            let base = if c.c >= c.o { BULL } else { BEAR };
+            let base = if c.c >= c.o { pal.bull } else { pal.bear };
             Bar::new(i as f64, c.v.max(0.0))
                 .width(VOLUME_WIDTH)
                 .fill(with_alpha(base, 120))
@@ -511,14 +487,14 @@ pub fn show(
 
     // ---- Gráfica de precios (velas + indicadores superpuestos) -----------------
     ui.horizontal_wrapped(|ui| {
-        legend_item(ui, BULL, LegendStyle::Bar, "Alcista", None);
-        legend_item(ui, BEAR, LegendStyle::Bar, "Bajista", None);
+        legend_item(ui, pal.bull, LegendStyle::Bar, "Alcista", None);
+        legend_item(ui, pal.bear, LegendStyle::Bar, "Bajista", None);
         for (series, name, color, style) in [
-            (sma20_ref, "SMA 20", SMA20_COLOR, LegendStyle::Line),
-            (sma50_ref, "SMA 50", SMA50_COLOR, LegendStyle::Line),
-            (sma200_ref, "SMA 200", SMA200_COLOR, LegendStyle::Line),
-            (ema20_ref, "EMA 20", EMA20_COLOR, LegendStyle::Line),
-            (ema50_ref, "EMA 50", EMA50_COLOR, LegendStyle::Line),
+            (sma20_ref, "SMA 20", pal.sma20, LegendStyle::Line),
+            (sma50_ref, "SMA 50", pal.sma50, LegendStyle::Line),
+            (sma200_ref, "SMA 200", pal.sma200, LegendStyle::Line),
+            (ema20_ref, "EMA 20", pal.ema20, LegendStyle::Line),
+            (ema50_ref, "EMA 50", pal.ema50, LegendStyle::Line),
         ] {
             if let Some(series) = series {
                 legend_item(
@@ -533,21 +509,21 @@ pub fn show(
         if let Some(b) = boll_ref {
             legend_item(
                 ui,
-                BOLLINGER_COLOR,
+                pal.bollinger,
                 LegendStyle::Line,
                 "Bollinger sup.",
                 last_value(&b.upper).map(|v| fmt_decimal(v, price_decimals)),
             );
             legend_item(
                 ui,
-                BOLLINGER_COLOR,
+                pal.bollinger,
                 LegendStyle::Dashed,
                 "Bollinger media",
                 last_value(&b.middle).map(|v| fmt_decimal(v, price_decimals)),
             );
             legend_item(
                 ui,
-                BOLLINGER_COLOR,
+                pal.bollinger,
                 LegendStyle::Line,
                 "Bollinger inf.",
                 last_value(&b.lower).map(|v| fmt_decimal(v, price_decimals)),
@@ -556,7 +532,7 @@ pub fn show(
         if let Some(series) = vwap_ref {
             legend_item(
                 ui,
-                VWAP_COLOR,
+                pal.vwap,
                 LegendStyle::Line,
                 "VWAP",
                 last_value(series).map(|v| fmt_decimal(v, price_decimals)),
@@ -570,6 +546,7 @@ pub fn show(
         width,
         axes_group,
         cursor_group,
+        pal,
     )
     .allow_boxed_zoom(true)
     .show_grid([true, true])
@@ -597,43 +574,51 @@ pub fn show(
                 .id("alpaca_candles"),
         );
         for (series, name, color) in [
-            (sma20_ref, "SMA 20", SMA20_COLOR),
-            (sma50_ref, "SMA 50", SMA50_COLOR),
-            (sma200_ref, "SMA 200", SMA200_COLOR),
-            (ema20_ref, "EMA 20", EMA20_COLOR),
-            (ema50_ref, "EMA 50", EMA50_COLOR),
+            (sma20_ref, "SMA 20", pal.sma20),
+            (sma50_ref, "SMA 50", pal.sma50),
+            (sma200_ref, "SMA 200", pal.sma200),
+            (ema20_ref, "EMA 20", pal.ema20),
+            (ema50_ref, "EMA 50", pal.ema50),
         ] {
             if let Some(series) = series {
                 plot_ui.line(
                     Line::new(name, line_points(series, scale))
                         .color(color)
-                        .width(1.6),
+                        .width(1.6)
+                        // El tooltip y la cruz los controla el formateador de la
+                        // gráfica; si la línea captura el hover, la cruz y el
+                        // tooltip saltan entre el puntero y la línea y parpadean.
+                        .allow_hover(false),
                 );
             }
         }
         if let Some(b) = boll_ref {
             plot_ui.line(
                 Line::new("Bollinger sup.", line_points(&b.upper, scale))
-                    .color(BOLLINGER_COLOR)
-                    .width(1.3),
+                    .color(pal.bollinger)
+                    .width(1.3)
+                    .allow_hover(false),
             );
             plot_ui.line(
                 Line::new("Bollinger media", line_points(&b.middle, scale))
-                    .color(BOLLINGER_COLOR)
+                    .color(pal.bollinger)
                     .style(LineStyle::dashed_dense())
-                    .width(1.2),
+                    .width(1.2)
+                    .allow_hover(false),
             );
             plot_ui.line(
                 Line::new("Bollinger inf.", line_points(&b.lower, scale))
-                    .color(BOLLINGER_COLOR)
-                    .width(1.3),
+                    .color(pal.bollinger)
+                    .width(1.3)
+                    .allow_hover(false),
             );
         }
         if let Some(series) = vwap_ref {
             plot_ui.line(
                 Line::new("VWAP", line_points(series, scale))
-                    .color(VWAP_COLOR)
-                    .width(1.4),
+                    .color(pal.vwap)
+                    .width(1.4)
+                    .allow_hover(false),
             );
         }
     });
@@ -642,12 +627,12 @@ pub fn show(
 
     // ---- Gráfica de volumen ------------------------------------------------------
     ui.horizontal_wrapped(|ui| {
-        legend_item(ui, BULL, LegendStyle::Bar, "Volumen alcista", None);
-        legend_item(ui, BEAR, LegendStyle::Bar, "Volumen bajista", None);
+        legend_item(ui, pal.bull, LegendStyle::Bar, "Volumen alcista", None);
+        legend_item(ui, pal.bear, LegendStyle::Bar, "Volumen bajista", None);
         if let Some(series) = volume_ma.as_deref() {
             legend_item(
                 ui,
-                VOLUME_MA_COLOR,
+                pal.volume_ma,
                 LegendStyle::Line,
                 "Media 20",
                 last_value(series).map(fmt_volume_compact),
@@ -660,6 +645,7 @@ pub fn show(
         width,
         axes_group,
         cursor_group,
+        pal,
     )
     .allow_boxed_zoom(false)
     .show_grid([true, false])
@@ -688,8 +674,9 @@ pub fn show(
         if let Some(series) = volume_ma.as_deref() {
             plot_ui.line(
                 Line::new("Media 20", line_points(series, PriceScale::Linear))
-                    .color(VOLUME_MA_COLOR)
-                    .width(1.4),
+                    .color(pal.volume_ma)
+                    .width(1.4)
+                    .allow_hover(false),
             );
         }
     });
@@ -700,15 +687,15 @@ pub fn show(
         ui.horizontal_wrapped(|ui| {
             legend_item(
                 ui,
-                RSI_COLOR,
+                pal.rsi,
                 LegendStyle::Line,
                 "RSI (14)",
                 last_value(series).map(|v| fmt_decimal(v, 1)),
             );
-            legend_item(ui, GUIDE_COLOR, LegendStyle::Dashed, "Guías 30 / 70", None);
+            legend_item(ui, pal.guide, LegendStyle::Dashed, "Guías 30 / 70", None);
         });
         let is_bottom = rsi_is_bottom;
-        let mut plot = base_plot("alpaca_rsi_plot", panel_h, width, axes_group, cursor_group)
+        let mut plot = base_plot("alpaca_rsi_plot", panel_h, width, axes_group, cursor_group, pal)
             .allow_boxed_zoom(false)
             .show_grid([true, true])
             .x_grid_spacer(x_grid)
@@ -729,15 +716,16 @@ pub fn show(
                 let name = fmt_decimal(level, 0);
                 plot_ui.hline(
                     HLine::new(name, level)
-                        .color(GUIDE_COLOR)
+                        .color(pal.guide)
                         .style(LineStyle::dashed_dense())
                         .width(1.0),
                 );
             }
             plot_ui.line(
                 Line::new("RSI (14)", line_points(series, PriceScale::Linear))
-                    .color(RSI_COLOR)
-                    .width(1.6),
+                    .color(pal.rsi)
+                    .width(1.6)
+                    .allow_hover(false),
             );
         });
     }
@@ -748,22 +736,22 @@ pub fn show(
         ui.horizontal_wrapped(|ui| {
             legend_item(
                 ui,
-                MACD_COLOR,
+                pal.macd,
                 LegendStyle::Line,
                 "MACD",
                 last_value(&series.macd).map(|v| fmt_decimal(v, 3)),
             );
             legend_item(
                 ui,
-                SIGNAL_COLOR,
+                pal.signal,
                 LegendStyle::Line,
                 "Señal",
                 last_value(&series.signal).map(|v| fmt_decimal(v, 3)),
             );
-            legend_item(ui, BULL, LegendStyle::Bar, "Histograma +", None);
-            legend_item(ui, BEAR, LegendStyle::Bar, "Histograma −", None);
+            legend_item(ui, pal.bull, LegendStyle::Bar, "Histograma +", None);
+            legend_item(ui, pal.bear, LegendStyle::Bar, "Histograma −", None);
         });
-        let mut plot = base_plot("alpaca_macd_plot", panel_h, width, axes_group, cursor_group)
+        let mut plot = base_plot("alpaca_macd_plot", panel_h, width, axes_group, cursor_group, pal)
             .allow_boxed_zoom(false)
             .show_grid([true, true])
             .x_grid_spacer(x_grid)
@@ -789,7 +777,7 @@ pub fn show(
                 if !v.is_finite() {
                     return None;
                 }
-                let color = if v >= 0.0 { BULL } else { BEAR };
+                let color = if v >= 0.0 { pal.bull } else { pal.bear };
                 Some(
                     Bar::new(i as f64, v)
                         .width(BODY_WIDTH)
@@ -800,7 +788,7 @@ pub fn show(
             .collect();
 
         plot.show(ui, |plot_ui| {
-            plot_ui.hline(HLine::new("0", 0.0).color(GUIDE_COLOR).width(1.0));
+            plot_ui.hline(HLine::new("0", 0.0).color(pal.guide).width(1.0));
             plot_ui.bar_chart(
                 BarChart::new("histograma", hist_bars)
                     .allow_hover(false)
@@ -808,13 +796,15 @@ pub fn show(
             );
             plot_ui.line(
                 Line::new("MACD", line_points(&series.macd, PriceScale::Linear))
-                    .color(MACD_COLOR)
-                    .width(1.6),
+                    .color(pal.macd)
+                    .width(1.6)
+                    .allow_hover(false),
             );
             plot_ui.line(
                 Line::new("Señal", line_points(&series.signal, PriceScale::Linear))
-                    .color(SIGNAL_COLOR)
-                    .width(1.4),
+                    .color(pal.signal)
+                    .width(1.4)
+                    .allow_hover(false),
             );
         });
     }
@@ -825,19 +815,19 @@ pub fn show(
         ui.horizontal_wrapped(|ui| {
             legend_item(
                 ui,
-                STOCH_K_COLOR,
+                pal.stoch_k,
                 LegendStyle::Line,
                 "%K (14, 3)",
                 last_value(&series.k).map(|v| fmt_decimal(v, 1)),
             );
             legend_item(
                 ui,
-                STOCH_D_COLOR,
+                pal.stoch_d,
                 LegendStyle::Line,
                 "%D (3)",
                 last_value(&series.d).map(|v| fmt_decimal(v, 1)),
             );
-            legend_item(ui, GUIDE_COLOR, LegendStyle::Dashed, "Guías 20 / 80", None);
+            legend_item(ui, pal.guide, LegendStyle::Dashed, "Guías 20 / 80", None);
         });
         let mut plot = base_plot(
             "alpaca_stoch_plot",
@@ -845,6 +835,7 @@ pub fn show(
             width,
             axes_group,
             cursor_group,
+            pal,
         )
         .allow_boxed_zoom(false)
         .show_grid([true, true])
@@ -866,20 +857,22 @@ pub fn show(
                 let name = fmt_decimal(level, 0);
                 plot_ui.hline(
                     HLine::new(name, level)
-                        .color(GUIDE_COLOR)
+                        .color(pal.guide)
                         .style(LineStyle::dashed_dense())
                         .width(1.0),
                 );
             }
             plot_ui.line(
                 Line::new("%K (14, 3)", line_points(&series.k, PriceScale::Linear))
-                    .color(STOCH_K_COLOR)
-                    .width(1.6),
+                    .color(pal.stoch_k)
+                    .width(1.6)
+                    .allow_hover(false),
             );
             plot_ui.line(
                 Line::new("%D (3)", line_points(&series.d, PriceScale::Linear))
-                    .color(STOCH_D_COLOR)
-                    .width(1.4),
+                    .color(pal.stoch_d)
+                    .width(1.4)
+                    .allow_hover(false),
             );
         });
     }
@@ -890,13 +883,13 @@ pub fn show(
         ui.horizontal_wrapped(|ui| {
             legend_item(
                 ui,
-                ATR_COLOR,
+                pal.atr,
                 LegendStyle::Line,
                 "ATR (14)",
                 last_value(series).map(|v| fmt_decimal(v, price_decimals)),
             );
         });
-        let mut plot = base_plot("alpaca_atr_plot", panel_h, width, axes_group, cursor_group)
+        let mut plot = base_plot("alpaca_atr_plot", panel_h, width, axes_group, cursor_group, pal)
             .allow_boxed_zoom(false)
             .show_grid([true, true])
             .x_grid_spacer(x_grid)
@@ -914,8 +907,9 @@ pub fn show(
         plot.show(ui, |plot_ui| {
             plot_ui.line(
                 Line::new("ATR (14)", line_points(series, PriceScale::Linear))
-                    .color(ATR_COLOR)
-                    .width(1.6),
+                    .color(pal.atr)
+                    .width(1.6)
+                    .allow_hover(false),
             );
         });
     }
@@ -976,7 +970,8 @@ fn legend_item(
     }
     ui.label(RichText::new(name).size(12.0).color(color));
     if let Some(value) = value {
-        ui.label(RichText::new(value).size(12.0).color(LEGEND_VALUE_COLOR));
+        let value_color = ui.visuals().text_color().gamma_multiply(0.72);
+        ui.label(RichText::new(value).size(12.0).color(value_color));
     }
     ui.add_space(6.0);
 }
@@ -989,6 +984,7 @@ fn base_plot<'a>(
     width: f32,
     axes_group: egui::Id,
     cursor_group: egui::Id,
+    pal: &Palette,
 ) -> Plot<'a> {
     Plot::new(id)
         .height(height)
@@ -1004,8 +1000,8 @@ fn base_plot<'a>(
         .allow_double_click_reset(true)
         .y_axis_position(HPlacement::Right)
         .y_axis_min_width(AXIS_MIN_WIDTH)
-        .grid_color(GRID_COLOR)
-        .cursor_color(CURSOR_COLOR)
+        .grid_color(pal.grid)
+        .cursor_color(pal.cursor)
         .link_axis(axes_group, [true, false])
         .link_cursor(cursor_group, [true, false])
 }

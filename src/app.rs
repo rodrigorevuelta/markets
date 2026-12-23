@@ -8,10 +8,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Duration as ChronoDuration, Local, Utc};
-use eframe::egui::{self, Align, Color32, Layout, RichText, Stroke, Ui};
+use eframe::egui::{self, Align, Layout, RichText, Stroke, Ui};
 
 use crate::alpaca::{AlpacaClient, BarsQuery};
-use crate::chart::{self, BEAR, BULL, ChartMeta};
+use crate::chart::{self, ChartMeta};
 use crate::config::Config;
 use crate::export;
 use crate::guide;
@@ -19,8 +19,9 @@ use crate::format::{
     self, fmt_datetime_local, fmt_decimal, fmt_pct, fmt_signed, fmt_volume_compact,
 };
 use crate::model::{AssetInfo, Candle, Feed, RangePreset, Summary, Timeframe, summarize};
-use crate::storage::{self, Settings, clean_symbol};
+use crate::storage::{self, CachedSeries, Settings, clean_symbol};
 use crate::stream::{self, StreamEvent, StreamHandle, StreamStatus};
+use crate::theme::{self, Palette};
 
 /// Cada cuánto se vuelven a pedir los datos si "Auto" está activado.
 const AUTO_REFRESH: Duration = Duration::from_secs(30);
@@ -38,21 +39,90 @@ const WATCHLIST_BUTTON_WIDTH: f32 = 118.0;
 /// desplegables, botones y casillas) para que queden alineados entre sí.
 const TOOLBAR_CONTROL_HEIGHT: f32 = 28.0;
 
-// Paleta de la aplicación (estilo oscuro).
-const BG: Color32 = Color32::from_rgb(0x13, 0x17, 0x22);
-const PANEL: Color32 = Color32::from_rgb(0x18, 0x1d, 0x2b);
-const INPUT_BG: Color32 = Color32::from_rgb(0x0d, 0x10, 0x17);
-const BORDER: Color32 = Color32::from_rgb(0x2a, 0x30, 0x40);
-const TEXT: Color32 = Color32::from_rgb(0xd1, 0xd4, 0xdc);
-const MUTED: Color32 = Color32::from_rgb(0x8b, 0x93, 0xa7);
-const ERROR_BG: Color32 = Color32::from_rgb(0x3a, 0x1d, 0x22);
-const ERROR_BORDER: Color32 = Color32::from_rgb(0x7a, 0x2e, 0x36);
-const ERROR_TEXT: Color32 = Color32::from_rgb(0xff, 0xb4, 0xab);
-const INFO_BG: Color32 = Color32::from_rgb(0x16, 0x2a, 0x33);
-const INFO_BORDER: Color32 = Color32::from_rgb(0x2c, 0x5a, 0x6e);
-const INFO_TEXT: Color32 = Color32::from_rgb(0xa8, 0xdc, 0xea);
-const OK_GREEN: Color32 = Color32::from_rgb(0x26, 0xa6, 0x9a);
-const WARN: Color32 = Color32::from_rgb(0xff, 0xb7, 0x4d);
+/// Peticiones que hay que hacer a Alpaca para completar una serie en caché.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct FetchPlan {
+    /// Hueco anterior por descargar: `(inicio, fin exclusivo opcional)`.
+    older: Option<(DateTime<Utc>, Option<DateTime<Utc>>)>,
+    /// Refresco de la parte reciente: inicio (inclusive) hasta ahora.
+    newer_from: Option<DateTime<Utc>>,
+}
+
+impl FetchPlan {
+    fn is_empty(&self) -> bool {
+        self.older.is_none() && self.newer_from.is_none()
+    }
+
+    fn steps(&self) -> Vec<(DateTime<Utc>, Option<DateTime<Utc>>)> {
+        let mut steps = Vec::new();
+        if let Some((start, end)) = self.older {
+            steps.push((start, end));
+        }
+        if let Some(start) = self.newer_from {
+            steps.push((start, None));
+        }
+        steps
+    }
+}
+
+/// Tiempo durante el que una serie se considera suficientemente reciente como
+/// para no volver a preguntar a Alpaca por velas nuevas.
+fn cache_ttl(timeframe: Timeframe) -> ChronoDuration {
+    match timeframe {
+        Timeframe::Min1 => ChronoDuration::seconds(30),
+        Timeframe::Min5 => ChronoDuration::minutes(2),
+        Timeframe::Min15 => ChronoDuration::minutes(5),
+        Timeframe::Min30 => ChronoDuration::minutes(10),
+        Timeframe::Hour1 => ChronoDuration::minutes(15),
+        Timeframe::Day1 => ChronoDuration::minutes(30),
+        Timeframe::Week1 => ChronoDuration::hours(2),
+    }
+}
+
+/// Decide qué huecos faltan en la caché para servir `range_start..ahora`.
+/// Si la caché ya cubre el rango y está fresca, el plan queda vacío (0 peticiones).
+fn plan_cache_fetch(
+    range_start: DateTime<Utc>,
+    cached: &CachedSeries,
+    timeframe: Timeframe,
+    force_refresh: bool,
+    now: DateTime<Utc>,
+) -> FetchPlan {
+    let Some(covered_from) = cached.covered_from else {
+        // No hay nada en caché para esta serie: primera descarga del rango.
+        return FetchPlan {
+            older: Some((range_start, None)),
+            newer_from: None,
+        };
+    };
+
+    // Hueco anterior: el rango pedido empieza antes de lo ya descargado.
+    let older = (range_start < covered_from).then_some((range_start, Some(covered_from)));
+
+    // Parte reciente: solo se pide si la serie no está fresca (o si se fuerza).
+    let fresh = !force_refresh
+        && cached
+            .last_fetch_at
+            .is_some_and(|fetched| now.signed_duration_since(fetched) < cache_ttl(timeframe));
+    let newer_from = if fresh {
+        None
+    } else {
+        // Se arranca en la última vela guardada (para actualizar la vela en
+        // curso) o, si no hay velas, en la última revalidación menos una vela.
+        let boundary = cached
+            .last_fetch_at
+            .map(|fetched| fetched - timeframe.approx_duration())
+            .unwrap_or(covered_from)
+            .max(covered_from);
+        let start = cached
+            .newest
+            .map(|newest| newest.max(boundary))
+            .unwrap_or(boundary);
+        Some(start)
+    };
+
+    FetchPlan { older, newer_from }
+}
 
 /// Pestañas principales de la aplicación.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,7 +212,6 @@ pub struct AlpacaChartApp {
 
 impl AlpacaChartApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        install_theme(&cc.egui_ctx);
         let (tx, rx) = mpsc::channel();
         let (assets_tx, assets_rx) = mpsc::channel();
         let (stream_tx, stream_rx) = mpsc::channel();
@@ -187,6 +256,7 @@ impl AlpacaChartApp {
             settings.feed = env_feed;
         }
         settings.normalize();
+        theme::install_theme(&cc.egui_ctx, settings.theme);
 
         // Lista de activos para el buscador: primero caché; si no, en segundo plano.
         let assets = storage::load_assets(ChronoDuration::hours(ASSETS_MAX_AGE_HOURS));
@@ -243,9 +313,15 @@ impl AlpacaChartApp {
                 app.timeframe,
                 app.range,
                 app.feed,
+                false,
             );
         }
         app
+    }
+
+    /// Paleta del tema activo.
+    fn palette(&self) -> &'static Palette {
+        theme::palette(self.settings.theme)
     }
 
     fn adjustment(&self) -> String {
@@ -267,8 +343,10 @@ impl AlpacaChartApp {
         self.settings.live = self.live;
     }
 
-    /// Descarga completa de las velas en un hilo aparte. Si hay datos en caché
-    /// para la misma consulta se muestran de inmediato mientras llega la descarga.
+    /// Carga las velas de una serie. Pinta al instante lo que ya hay en caché y
+    /// solo pide a Alpaca los huecos que faltan (rango más antiguo y/o velas
+    /// nuevas). Si la caché cubre el rango y está fresca, no hace ninguna petición.
+    /// Con `force_refresh` se comprueban siempre las velas nuevas.
     fn request_load(
         &mut self,
         ctx: &egui::Context,
@@ -276,6 +354,7 @@ impl AlpacaChartApp {
         timeframe: Timeframe,
         range: RangePreset,
         feed: Feed,
+        force_refresh: bool,
     ) {
         let Some(client) = self.client.clone() else {
             return;
@@ -298,64 +377,92 @@ impl AlpacaChartApp {
         self.request_seq += 1;
         let request_id = self.request_seq;
         self.active_request = Some(request_id);
-        self.loading = true;
         self.error = None;
         self.last_auto_refresh = Some(Instant::now());
         self.suggestions_rect = None;
 
-        // Caché: pintar al instante lo último descargado (se revalidará abajo).
-        if let Some((fetched_at, candles)) =
-            storage::load_bars(&symbol, timeframe, range, feed, &adjustment)
-        {
-            let same_view = self.data.as_ref().is_some_and(|d| {
-                d.symbol == symbol && d.timeframe == timeframe && d.range == range
-            });
+        let now = Utc::now();
+        let range_start = now - range.duration();
+        let cached = storage::load_bars(&symbol, timeframe, feed, &adjustment, range_start)
+            .unwrap_or_default();
+        let same_view = self.data.as_ref().is_some_and(|d| {
+            d.symbol == symbol && d.timeframe == timeframe && d.range == range
+        });
+        let plan = plan_cache_fetch(range_start, &cached, timeframe, force_refresh, now);
+
+        // Caché: pintar al instante lo ya descargado para esta serie.
+        if !cached.candles.is_empty() || (plan.is_empty() && cached.covered_from.is_some()) {
             self.reset_view = self.reset_view || !same_view;
             self.data = Some(ChartData {
                 symbol: symbol.clone(),
                 timeframe,
                 range,
                 feed,
-                candles,
-                fetched_at: fetched_at.with_timezone(&Local),
+                candles: cached.candles.clone(),
+                fetched_at: cached.last_fetch_at.unwrap_or(now).with_timezone(&Local),
                 from_cache: true,
             });
         }
 
+        if plan.is_empty() {
+            // La caché cubre todo el rango y sigue fresca: 0 peticiones.
+            self.active_request = None;
+            self.loading = false;
+            return;
+        }
+
+        self.loading = true;
+        let cached_in_range = cached.candles;
         let ctx_bg = ctx.clone();
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let start = Utc::now() - range.duration();
-            let query = BarsQuery {
-                symbol: &symbol,
-                timeframe,
-                start,
-                feed,
-                adjustment: &adjustment,
-            };
-            let result = client
-                .fetch_bars(&query)
-                .map(|candles| {
-                    if !candles.is_empty() {
-                        let _ = storage::save_bars(
+            let mut fetched: Vec<Candle> = Vec::new();
+            let mut first_error: Option<String> = None;
+
+            for (start, end) in plan.steps() {
+                let query = BarsQuery {
+                    symbol: &symbol,
+                    timeframe,
+                    start,
+                    end,
+                    feed,
+                    adjustment: &adjustment,
+                };
+                match client.fetch_bars(&query) {
+                    Ok(candles) => {
+                        let _ = storage::upsert_bars(
                             &symbol,
                             timeframe,
-                            range,
                             feed,
                             &adjustment,
+                            start,
                             Utc::now(),
                             &candles,
                         );
+                        fetched.extend(candles);
                     }
-                    FetchResult {
+                    Err(e) => {
+                        if first_error.is_none() {
+                            first_error = Some(format!("{e:#}"));
+                        }
+                    }
+                }
+            }
+
+            let result = match first_error {
+                Some(err) => Err(err),
+                None => {
+                    let mut candles = merge_candles(&cached_in_range, &fetched);
+                    candles.retain(|c| c.t >= range_start);
+                    Ok(FetchResult {
                         symbol: symbol.clone(),
                         timeframe,
                         range,
                         feed,
                         candles,
-                    }
-                })
-                .map_err(|e| format!("{e:#}"));
+                    })
+                }
+            };
             let _ = tx.send(FetchOutcome { request_id, result });
             ctx_bg.request_repaint();
         });
@@ -394,6 +501,7 @@ impl AlpacaChartApp {
                 symbol: &symbol,
                 timeframe,
                 start,
+                end: None,
                 feed,
                 adjustment: &adjustment,
             };
@@ -401,12 +509,12 @@ impl AlpacaChartApp {
                 .fetch_bars(&query)
                 .map(|fresh| {
                     let merged = merge_candles(&existing, &fresh);
-                    let _ = storage::save_bars(
+                    let _ = storage::upsert_bars(
                         &symbol,
                         timeframe,
-                        range,
                         feed,
                         &adjustment,
+                        start,
                         Utc::now(),
                         &merged,
                     );
@@ -669,7 +777,9 @@ impl AlpacaChartApp {
     // ------------------------------------------------------------------ UI ----
 
     fn toolbar_ui(&mut self, ui: &mut Ui) {
+        let pal = self.palette();
         let mut load_now: Option<(String, Timeframe, RangePreset, Feed)> = None;
+        let mut force_refresh = false;
         let mut export_csv = false;
         let mut export_png = false;
 
@@ -683,7 +793,7 @@ impl AlpacaChartApp {
                 RichText::new("Alpaca Chart")
                     .strong()
                     .size(18.0)
-                    .color(Color32::WHITE),
+                    .color(pal.heading),
             );
             ui.separator();
             if ui
@@ -702,7 +812,7 @@ impl AlpacaChartApp {
             }
             ui.separator();
 
-            ui.label(RichText::new("Símbolo").color(MUTED));
+            ui.label(RichText::new("Símbolo").color(pal.muted));
             let edit = ui
                 .add(
                     egui::TextEdit::singleline(&mut self.symbol_input)
@@ -720,21 +830,21 @@ impl AlpacaChartApp {
             self.symbol_edit_id = Some(edit.id);
             let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
 
-            ui.label(RichText::new("Temporalidad").color(MUTED));
+            ui.label(RichText::new("Temporalidad").color(pal.muted));
             combo_box(ui, "timeframe_combo", self.timeframe.label(), 86.0, |ui| {
                 for tf in Timeframe::ALL {
                     ui.selectable_value(&mut self.timeframe, tf, tf.label());
                 }
             });
 
-            ui.label(RichText::new("Rango").color(MUTED));
+            ui.label(RichText::new("Rango").color(pal.muted));
             combo_box(ui, "range_combo", self.range.label(), 58.0, |ui| {
                 for r in RangePreset::ALL {
                     ui.selectable_value(&mut self.range, r, r.label());
                 }
             });
 
-            ui.label(RichText::new("Feed").color(MUTED));
+            ui.label(RichText::new("Feed").color(pal.muted));
             combo_box(ui, "feed_combo", self.feed.label(), 70.0, |ui| {
                 for f in Feed::ALL {
                     ui.selectable_value(&mut self.feed, f, f.label());
@@ -771,16 +881,16 @@ impl AlpacaChartApp {
             }
             if self.live {
                 let (color, tip) = match &self.stream_status {
-                    StreamStatus::Idle => (MUTED, "Streaming en espera de datos".to_string()),
+                    StreamStatus::Idle => (pal.muted, "Streaming en espera de datos".to_string()),
                     StreamStatus::Connecting => {
-                        (WARN, "Conectando al streaming de Alpaca…".to_string())
+                        (pal.warn, "Conectando al streaming de Alpaca…".to_string())
                     }
                     StreamStatus::Connected => (
-                        OK_GREEN,
+                        pal.green,
                         "Conectado: la última vela se actualiza con cada operación".to_string(),
                     ),
-                    StreamStatus::Disconnected(msg) => (WARN, format!("Reconectando: {msg}")),
-                    StreamStatus::Failed(msg) => (BEAR, format!("Sin conexión: {msg}")),
+                    StreamStatus::Disconnected(msg) => (pal.warn, format!("Reconectando: {msg}")),
+                    StreamStatus::Failed(msg) => (pal.bear, format!("Sin conexión: {msg}")),
                 };
                 ui.colored_label(color, "●").on_hover_text(tip);
             }
@@ -811,7 +921,7 @@ impl AlpacaChartApp {
 
             ui.menu_button("Indicadores", |ui| {
                 let ind = &mut self.settings.indicators;
-                ui.label(RichText::new("Medias sobre el precio").color(MUTED).size(12.0));
+                ui.label(RichText::new("Medias sobre el precio").color(pal.muted).size(12.0));
                 ui.checkbox(&mut ind.sma20, "SMA 20");
                 ui.checkbox(&mut ind.sma50, "SMA 50");
                 ui.checkbox(&mut ind.sma200, "SMA 200");
@@ -820,7 +930,7 @@ impl AlpacaChartApp {
                 ui.checkbox(&mut ind.bollinger, "Bandas de Bollinger (20, 2)");
                 ui.checkbox(&mut ind.vwap, "VWAP");
                 ui.separator();
-                ui.label(RichText::new("Paneles y volumen").color(MUTED).size(12.0));
+                ui.label(RichText::new("Paneles y volumen").color(pal.muted).size(12.0));
                 ui.checkbox(&mut ind.volume_ma, "Volumen medio (20)");
                 ui.checkbox(&mut ind.rsi, "RSI (14)");
                 ui.checkbox(&mut ind.macd, "MACD (12, 26, 9)");
@@ -858,9 +968,10 @@ impl AlpacaChartApp {
             ui.separator();
             let refresh_clicked = ui
                 .button("Actualizar")
-                .on_hover_text("Volver a descargar los datos que se están mostrando")
+                .on_hover_text("Buscar velas nuevas en Alpaca y actualizar la caché")
                 .clicked();
             if refresh_clicked {
+                force_refresh = true;
                 load_now = Some(match &self.data {
                     Some(d) => (d.symbol.clone(), d.timeframe, d.range, d.feed),
                     None => (
@@ -872,17 +983,32 @@ impl AlpacaChartApp {
                 });
             }
 
+            let next_theme = self.settings.theme.other();
+            if ui
+                .button(format!("Tema: {}", self.settings.theme.label()))
+                .on_hover_text(format!(
+                    "Cambiar al tema {} (se guarda entre sesiones)",
+                    next_theme.label().to_ascii_lowercase()
+                ))
+                .clicked()
+            {
+                self.settings.theme = next_theme;
+                theme::install_theme(ui.ctx(), next_theme);
+                // Repinta para aplicar la nueva paleta en el siguiente fotograma.
+                ui.ctx().request_repaint();
+            }
+
             if self.assets_loading {
                 ui.spinner();
                 ui.label(
                     RichText::new("Cargando lista de símbolos…")
-                        .color(MUTED)
+                        .color(pal.muted)
                         .size(12.0),
                 );
             } else if let Some(err) = &self.assets_error {
                 ui.label(
                     RichText::new("Sugerencias no disponibles")
-                        .color(MUTED)
+                        .color(pal.muted)
                         .size(12.0),
                 )
                 .on_hover_text(format!(
@@ -893,7 +1019,7 @@ impl AlpacaChartApp {
 
         if let Some((symbol, timeframe, range, feed)) = load_now {
             let ctx = ui.ctx().clone();
-            self.request_load(&ctx, symbol, timeframe, range, feed);
+            self.request_load(&ctx, symbol, timeframe, range, feed, force_refresh);
         }
         if export_csv {
             self.export_csv();
@@ -926,6 +1052,7 @@ impl AlpacaChartApp {
             return;
         }
 
+        let pal = self.palette();
         let query = self.symbol_input.trim().to_ascii_uppercase();
         let matches: Vec<AssetInfo> = self
             .assets
@@ -957,8 +1084,8 @@ impl AlpacaChartApp {
             .fixed_pos(pos)
             .show(&ctx, |ui| {
                 egui::Frame::NONE
-                    .fill(PANEL)
-                    .stroke(Stroke::new(1.0, BORDER))
+                    .fill(pal.panel)
+                    .stroke(Stroke::new(1.0, pal.border))
                     .corner_radius(6)
                     .inner_margin(egui::Margin::same(4))
                     .show(ui, |ui| {
@@ -1001,12 +1128,13 @@ impl AlpacaChartApp {
     }
 
     fn watchlist_ui(&mut self, ui: &mut Ui) {
+        let pal = self.palette();
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("Watchlist")
                     .strong()
                     .size(15.0)
-                    .color(Color32::WHITE),
+                    .color(pal.heading),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
@@ -1059,7 +1187,7 @@ impl AlpacaChartApp {
                             RichText::new(
                                 "No hay símbolos guardados. Carga uno y pulsa «Añadir».",
                             )
-                            .color(MUTED)
+                            .color(pal.muted)
                             .size(12.0),
                         );
                     }
@@ -1071,9 +1199,9 @@ impl AlpacaChartApp {
                                 let selected =
                                     self.data.as_ref().is_some_and(|d| d.symbol == *sym);
                                 let label = RichText::new(sym).strong().color(if selected {
-                                    Color32::WHITE
+                                    pal.heading
                                 } else {
-                                    TEXT
+                                    pal.text
                                 });
                                 let clicked = ui
                                     .add_sized(
@@ -1106,24 +1234,25 @@ impl AlpacaChartApp {
         if let Some(symbol) = to_load {
             let ctx = ui.ctx().clone();
             self.symbol_input = symbol.clone();
-            self.request_load(&ctx, symbol, self.timeframe, self.range, self.feed);
+            self.request_load(&ctx, symbol, self.timeframe, self.range, self.feed, false);
         }
     }
 
     /// Aviso de error (con botón de reintentar), aviso de éxito y resumen de
     /// las cotizaciones encima de la gráfica.
     fn header_ui(&mut self, ui: &mut Ui) {
+        let pal = self.palette();
         let mut retry = false;
         if let Some(err) = self.error.clone() {
             egui::Frame::NONE
-                .fill(ERROR_BG)
-                .stroke(Stroke::new(1.0, ERROR_BORDER))
+                .fill(pal.error_bg)
+                .stroke(Stroke::new(1.0, pal.error_border))
                 .corner_radius(6)
                 .inner_margin(egui::Margin::symmetric(10, 8))
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Error").strong().color(ERROR_TEXT));
-                        ui.label(RichText::new(err).color(ERROR_TEXT));
+                        ui.label(RichText::new("Error").strong().color(pal.error_text));
+                        ui.label(RichText::new(err).color(pal.error_text));
                         if ui
                             .button("Reintentar")
                             .on_hover_text("Volver a intentar la última consulta")
@@ -1146,19 +1275,19 @@ impl AlpacaChartApp {
                     self.feed,
                 ),
             };
-            self.request_load(&ctx, symbol, timeframe, range, feed);
+            self.request_load(&ctx, symbol, timeframe, range, feed, true);
         }
 
         let mut dismiss_notice = false;
         if let Some((msg, _)) = self.notice.clone() {
             egui::Frame::NONE
-                .fill(INFO_BG)
-                .stroke(Stroke::new(1.0, INFO_BORDER))
+                .fill(pal.info_bg)
+                .stroke(Stroke::new(1.0, pal.info_border))
                 .corner_radius(6)
                 .inner_margin(egui::Margin::symmetric(10, 6))
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(msg).color(INFO_TEXT));
+                        ui.label(RichText::new(msg).color(pal.info_text));
                         if ui.small_button("×").on_hover_text("Cerrar aviso").clicked() {
                             dismiss_notice = true;
                         }
@@ -1175,8 +1304,8 @@ impl AlpacaChartApp {
             && let Some(s) = summarize(&d.candles)
         {
             egui::Frame::NONE
-                .fill(PANEL)
-                .stroke(Stroke::new(1.0, BORDER))
+                .fill(pal.panel)
+                .stroke(Stroke::new(1.0, pal.border))
                 .corner_radius(8)
                 .inner_margin(egui::Margin::symmetric(14, 8))
                 .show(ui, |ui| {
@@ -1187,12 +1316,13 @@ impl AlpacaChartApp {
     }
 
     fn summary_bar(&self, ui: &mut Ui, d: &ChartData, s: &Summary) {
+        let pal = self.palette();
         let change_color = if s.change > 0.0 {
-            BULL
+            pal.bull
         } else if s.change < 0.0 {
-            BEAR
+            pal.bear
         } else {
-            MUTED
+            pal.muted
         };
         let dec = format::decimals_for_price(s.last);
         let pct = s.change_pct.map(fmt_pct).unwrap_or_else(|| "—".to_string());
@@ -1203,11 +1333,11 @@ impl AlpacaChartApp {
                 RichText::new(&d.symbol)
                     .strong()
                     .size(18.0)
-                    .color(Color32::WHITE),
+                    .color(pal.heading),
             );
             ui.label(
                 RichText::new(format!("· {} · {}", d.timeframe.label(), d.range.label()))
-                    .color(MUTED)
+                    .color(pal.muted)
                     .size(13.0),
             );
             ui.add_space(8.0);
@@ -1215,7 +1345,7 @@ impl AlpacaChartApp {
                 RichText::new(format!("$ {}", fmt_decimal(s.last, dec)))
                     .strong()
                     .size(20.0)
-                    .color(Color32::WHITE),
+                    .color(pal.heading),
             )
             .on_hover_text("Último precio de cierre");
             ui.label(
@@ -1228,20 +1358,23 @@ impl AlpacaChartApp {
             ui.separator();
             stat(
                 ui,
+                pal,
                 "Máx. periodo",
                 format!("$ {}", fmt_decimal(s.period_high, dec)),
             );
             stat(
                 ui,
+                pal,
                 "Mín. periodo",
                 format!("$ {}", fmt_decimal(s.period_low, dec)),
             );
-            stat(ui, "Volumen", fmt_volume_compact(s.total_volume));
-            stat(ui, "Velas", s.bars.to_string());
+            stat(ui, pal, "Volumen", fmt_volume_compact(s.total_volume));
+            stat(ui, pal, "Velas", s.bars.to_string());
         });
     }
 
     fn status_ui(&self, ui: &mut Ui) {
+        let pal = self.palette();
         ui.horizontal(|ui| {
             if let Some(d) = &self.data {
                 let adjustment = self.adjustment();
@@ -1251,31 +1384,31 @@ impl AlpacaChartApp {
                     d.feed.label(),
                     fmt_datetime_local(&d.fetched_at)
                 );
-                ui.label(RichText::new(left).size(12.0).color(MUTED));
+                ui.label(RichText::new(left).size(12.0).color(pal.muted));
 
                 if self.live {
                     ui.separator();
                     let (color, text, tip) = match &self.stream_status {
                         StreamStatus::Idle => (
-                            MUTED,
+                            pal.muted,
                             "En vivo en espera".to_string(),
                             "No hay datos cargados todavía".to_string(),
                         ),
                         StreamStatus::Connecting => (
-                            WARN,
+                            pal.warn,
                             "Conectando…".to_string(),
                             "Abriendo el WebSocket de Alpaca".to_string(),
                         ),
                         StreamStatus::Connected => (
-                            OK_GREEN,
+                            pal.green,
                             format!("En vivo ({})", d.feed.stream_feed().to_ascii_uppercase()),
                             "Recibiendo operaciones en tiempo real".to_string(),
                         ),
                         StreamStatus::Disconnected(msg) => {
-                            (WARN, "Reconectando…".to_string(), msg.clone())
+                            (pal.warn, "Reconectando…".to_string(), msg.clone())
                         }
                         StreamStatus::Failed(msg) => {
-                            (BEAR, "En vivo sin conexión".to_string(), msg.clone())
+                            (pal.bear, "En vivo sin conexión".to_string(), msg.clone())
                         }
                     };
                     ui.label(RichText::new(format!("● {text}")).size(12.0).color(color))
@@ -1286,18 +1419,19 @@ impl AlpacaChartApp {
                     ui.label(
                         RichText::new("Arrastra: mover · Rueda: zoom · Clic derecho: zona · Doble clic: restablecer")
                             .size(12.0)
-                            .color(MUTED),
+                            .color(pal.muted),
                     );
                 });
             } else {
-                ui.label(RichText::new("Listo").size(12.0).color(MUTED));
+                ui.label(RichText::new("Listo").size(12.0).color(pal.muted));
             }
         });
     }
 
     fn central_ui(&mut self, ui: &mut Ui) {
+        let pal = self.palette();
         if let Some(message) = self.setup_error.clone() {
-            credentials_card(ui, &message);
+            credentials_card(ui, pal, &message);
             return;
         }
 
@@ -1326,6 +1460,7 @@ impl AlpacaChartApp {
             );
             retry = message_card(
                 ui,
+                pal,
                 "Sin datos para esta consulta",
                 &body,
                 Some("Probar de nuevo"),
@@ -1337,7 +1472,7 @@ impl AlpacaChartApp {
                 ui.add_space(10.0);
                 ui.label(
                     RichText::new("Cargando cotizaciones desde Alpaca…")
-                        .color(MUTED)
+                        .color(pal.muted)
                         .size(16.0),
                 );
             });
@@ -1351,6 +1486,7 @@ impl AlpacaChartApp {
             };
             retry = message_card(
                 ui,
+                pal,
                 "Aún no hay datos que mostrar",
                 &body,
                 Some("Reintentar"),
@@ -1368,7 +1504,7 @@ impl AlpacaChartApp {
                     self.feed,
                 ),
             };
-            self.request_load(&ctx, symbol, timeframe, range, feed);
+            self.request_load(&ctx, symbol, timeframe, range, feed, true);
         }
     }
 }
@@ -1376,6 +1512,7 @@ impl AlpacaChartApp {
 impl eframe::App for AlpacaChartApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let pal = self.palette();
         self.handle_screenshot_events(&ctx);
         self.poll_results();
         self.tick_auto_refresh(&ctx);
@@ -1389,7 +1526,7 @@ impl eframe::App for AlpacaChartApp {
                 .default_size(92.0)
                 .frame(
                     egui::Frame::NONE
-                        .fill(PANEL)
+                        .fill(pal.panel)
                         .inner_margin(egui::Margin::symmetric(16, 10)),
                 )
                 .show(ui, |ui| self.toolbar_ui(ui));
@@ -1400,7 +1537,7 @@ impl eframe::App for AlpacaChartApp {
                 .resizable(false)
                 .frame(
                     egui::Frame::NONE
-                        .fill(PANEL)
+                        .fill(pal.panel)
                         .inner_margin(egui::Margin::symmetric(16, 6)),
                 )
                 .show(ui, |ui| self.status_ui(ui));
@@ -1413,7 +1550,7 @@ impl eframe::App for AlpacaChartApp {
                 .exact_size(182.0)
                 .frame(
                     egui::Frame::NONE
-                        .fill(PANEL)
+                        .fill(pal.panel)
                         .inner_margin(egui::Margin::symmetric(12, 12)),
                 )
                 .show(ui, |ui| self.watchlist_ui(ui));
@@ -1422,16 +1559,16 @@ impl eframe::App for AlpacaChartApp {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
-                    .fill(BG)
+                    .fill(pal.bg)
                     .inner_margin(egui::Margin::symmetric(16, 12)),
             )
             .show(ui, |ui| match self.tab {
                 MainTab::Chart => self.central_ui(ui),
                 MainTab::Guide => {
                     if let Some(message) = self.setup_error.clone() {
-                        credentials_card(ui, &message);
+                        credentials_card(ui, pal, &message);
                     } else {
-                        guide::show(ui);
+                        guide::show(ui, pal);
                     }
                 }
             });
@@ -1545,28 +1682,34 @@ fn combo_box(ui: &mut Ui, id: &str, selected: &str, width: f32, add: impl FnOnce
         .show_ui(ui, add);
 }
 
-fn stat(ui: &mut Ui, label: &str, value: String) {
-    ui.label(RichText::new(label).color(MUTED).size(13.0));
-    ui.label(RichText::new(value).color(TEXT).size(13.0).strong());
+fn stat(ui: &mut Ui, pal: &Palette, label: &str, value: String) {
+    ui.label(RichText::new(label).color(pal.muted).size(13.0));
+    ui.label(RichText::new(value).color(pal.text).size(13.0).strong());
     ui.add_space(6.0);
 }
 
 /// Tarjeta centrada para estados vacíos o sin resultados. Devuelve `true` si se
 /// pulsó el botón de reintentar (cuando `retry_label` es `Some`).
-fn message_card(ui: &mut Ui, title: &str, body: &str, retry_label: Option<&str>) -> bool {
+fn message_card(
+    ui: &mut Ui,
+    pal: &Palette,
+    title: &str,
+    body: &str,
+    retry_label: Option<&str>,
+) -> bool {
     let mut retry = false;
     ui.add_space((ui.available_height() * 0.24).max(16.0));
     ui.vertical_centered(|ui| {
         egui::Frame::NONE
-            .fill(PANEL)
-            .stroke(Stroke::new(1.0, BORDER))
+            .fill(pal.panel)
+            .stroke(Stroke::new(1.0, pal.border))
             .corner_radius(10)
             .inner_margin(egui::Margin::symmetric(26, 22))
             .show(ui, |ui| {
                 ui.set_max_width(580.0);
-                ui.label(RichText::new(title).strong().size(18.0).color(TEXT));
+                ui.label(RichText::new(title).strong().size(18.0).color(pal.text));
                 ui.add_space(8.0);
-                ui.label(RichText::new(body).color(MUTED).size(14.0));
+                ui.label(RichText::new(body).color(pal.muted).size(14.0));
                 if let Some(label) = retry_label {
                     ui.add_space(14.0);
                     if ui
@@ -1582,12 +1725,12 @@ fn message_card(ui: &mut Ui, title: &str, body: &str, retry_label: Option<&str>)
 }
 
 /// Tarjeta de ayuda cuando faltan las credenciales de Alpaca.
-fn credentials_card(ui: &mut Ui, message: &str) {
+fn credentials_card(ui: &mut Ui, pal: &Palette, message: &str) {
     ui.add_space((ui.available_height() * 0.08).max(8.0));
     ui.vertical_centered(|ui| {
         egui::Frame::NONE
-            .fill(PANEL)
-            .stroke(Stroke::new(1.0, BORDER))
+            .fill(pal.panel)
+            .stroke(Stroke::new(1.0, pal.border))
             .corner_radius(12)
             .inner_margin(egui::Margin::symmetric(28, 24))
             .show(ui, |ui| {
@@ -1596,14 +1739,14 @@ fn credentials_card(ui: &mut Ui, message: &str) {
                     RichText::new("Configura tus credenciales de Alpaca")
                         .strong()
                         .size(22.0)
-                        .color(Color32::WHITE),
+                        .color(pal.heading),
                 );
                 ui.add_space(10.0);
-                ui.label(RichText::new(message).color(TEXT).size(14.0));
+                ui.label(RichText::new(message).color(pal.text).size(14.0));
                 ui.add_space(14.0);
                 egui::Frame::NONE
-                    .fill(INPUT_BG)
-                    .stroke(Stroke::new(1.0, BORDER))
+                    .fill(pal.input_bg)
+                    .stroke(Stroke::new(1.0, pal.border))
                     .corner_radius(8)
                     .inner_margin(egui::Margin::same(14))
                     .show(ui, |ui| {
@@ -1617,7 +1760,7 @@ fn credentials_card(ui: &mut Ui, message: &str) {
                             )
                             .monospace()
                             .size(13.0)
-                            .color(TEXT),
+                            .color(pal.text),
                         );
                     });
                 ui.add_space(12.0);
@@ -1625,71 +1768,10 @@ fn credentials_card(ui: &mut Ui, message: &str) {
                     RichText::new(
                         "Ejecuta la aplicación desde la carpeta del proyecto (donde están Cargo.toml y .env), por ejemplo con `cargo run --release`.",
                     )
-                    .color(MUTED)
+                    .color(pal.muted)
                     .size(13.0),
                 );
             });
-    });
-}
-
-/// Instala la paleta oscura y los tamaños de texto de la aplicación.
-fn install_theme(ctx: &egui::Context) {
-    ctx.set_theme(egui::ThemePreference::Dark);
-
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = BG;
-    visuals.window_fill = PANEL;
-    visuals.extreme_bg_color = INPUT_BG;
-    visuals.faint_bg_color = Color32::from_rgb(0x1b, 0x21, 0x30);
-    visuals.override_text_color = Some(TEXT);
-    visuals.selection.bg_fill = Color32::from_rgb(0x2c, 0x4f, 0x8a);
-    visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
-
-    visuals.widgets.noninteractive.bg_fill = PANEL;
-    visuals.widgets.noninteractive.weak_bg_fill = PANEL;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
-
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(0x22, 0x29, 0x3a);
-    visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(0x22, 0x29, 0x3a);
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0x33, 0x3c, 0x52));
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
-
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(0x2c, 0x35, 0x4b);
-    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x2c, 0x35, 0x4b);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0x4c, 0x9a, 0xff));
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::WHITE);
-
-    visuals.widgets.active.bg_fill = Color32::from_rgb(0x36, 0x42, 0x5e);
-    visuals.widgets.active.weak_bg_fill = Color32::from_rgb(0x36, 0x42, 0x5e);
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0x6b, 0xa8, 0xff));
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
-
-    visuals.widgets.open.bg_fill = Color32::from_rgb(0x22, 0x29, 0x3a);
-    visuals.widgets.open.weak_bg_fill = Color32::from_rgb(0x22, 0x29, 0x3a);
-    visuals.widgets.open.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0x33, 0x3c, 0x52));
-    visuals.widgets.open.fg_stroke = Stroke::new(1.0, TEXT);
-
-    ctx.set_visuals(visuals);
-
-    ctx.all_styles_mut(|style| {
-        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        style.spacing.button_padding = egui::vec2(12.0, 5.0);
-        style
-            .text_styles
-            .insert(egui::TextStyle::Body, egui::FontId::proportional(14.0));
-        style
-            .text_styles
-            .insert(egui::TextStyle::Button, egui::FontId::proportional(14.0));
-        style
-            .text_styles
-            .insert(egui::TextStyle::Small, egui::FontId::proportional(12.0));
-        style
-            .text_styles
-            .insert(egui::TextStyle::Heading, egui::FontId::proportional(20.0));
-        style
-            .text_styles
-            .insert(egui::TextStyle::Monospace, egui::FontId::monospace(13.0));
     });
 }
 
@@ -1776,5 +1858,106 @@ mod tests {
         let same = merge_candles(&existing, &[]);
         assert_eq!(same.len(), 3);
         assert_eq!(same[2].c, 12.0);
+    }
+
+    fn dt(s: &str) -> DateTime<Utc> {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn fetch_plan_requests_everything_only_when_cache_is_empty() {
+        let range_start = dt("2025-01-01T00:00:00Z");
+        let now = dt("2025-06-01T00:00:00Z");
+        let plan = plan_cache_fetch(
+            range_start,
+            &CachedSeries::default(),
+            Timeframe::Day1,
+            false,
+            now,
+        );
+        assert_eq!(
+            plan,
+            FetchPlan {
+                older: Some((range_start, None)),
+                newer_from: None,
+            }
+        );
+    }
+
+    #[test]
+    fn fetch_plan_makes_no_requests_when_cache_is_fresh_and_covers_range() {
+        let range_start = dt("2025-01-01T00:00:00Z");
+        let now = dt("2025-06-01T00:00:00Z");
+        let cached = CachedSeries {
+            covered_from: Some(dt("2024-12-01T00:00:00Z")),
+            newest: Some(dt("2025-05-30T04:00:00Z")),
+            last_fetch_at: Some(dt("2025-05-31T23:50:00Z")),
+            ..CachedSeries::default()
+        };
+        let plan = plan_cache_fetch(range_start, &cached, Timeframe::Day1, false, now);
+        assert!(plan.is_empty());
+        assert!(plan.steps().is_empty());
+    }
+
+    #[test]
+    fn fetch_plan_requests_only_the_older_gap_for_a_wider_range() {
+        let old_covered = dt("2024-12-01T00:00:00Z");
+        let wider_start = dt("2024-01-01T00:00:00Z");
+        let now = dt("2025-06-01T00:00:00Z");
+        let cached = CachedSeries {
+            covered_from: Some(old_covered),
+            newest: Some(dt("2025-05-30T04:00:00Z")),
+            last_fetch_at: Some(dt("2025-05-31T23:50:00Z")),
+            ..CachedSeries::default()
+        };
+        let plan = plan_cache_fetch(wider_start, &cached, Timeframe::Day1, false, now);
+        assert_eq!(plan.older, Some((wider_start, Some(old_covered))));
+        assert_eq!(plan.newer_from, None);
+        assert_eq!(plan.steps(), vec![(wider_start, Some(old_covered))]);
+    }
+
+    #[test]
+    fn fetch_plan_requests_only_new_bars_when_cache_is_stale() {
+        let range_start = dt("2025-01-01T00:00:00Z");
+        let now = dt("2025-06-01T00:00:00Z");
+        let covered = dt("2024-12-01T00:00:00Z");
+        let newest = dt("2025-05-30T04:00:00Z");
+        let cached = CachedSeries {
+            covered_from: Some(covered),
+            newest: Some(newest),
+            last_fetch_at: Some(dt("2025-05-30T05:00:00Z")),
+            ..CachedSeries::default()
+        };
+        let plan = plan_cache_fetch(range_start, &cached, Timeframe::Day1, false, now);
+        assert_eq!(plan.older, None);
+        // Se pide desde la última vela guardada, no desde el inicio del rango.
+        assert_eq!(plan.newer_from, Some(newest));
+        assert_eq!(plan.steps(), vec![(newest, None)]);
+
+        // El botón Actualizar (force) también pide solo desde la última vela.
+        let forced = plan_cache_fetch(range_start, &cached, Timeframe::Day1, true, now);
+        assert_eq!(forced.older, None);
+        assert_eq!(forced.newer_from, Some(newest));
+    }
+
+    #[test]
+    fn fetch_plan_with_empty_fresh_series_looks_for_bars_after_last_check() {
+        let covered = dt("2025-05-31T00:00:00Z");
+        let fetched = dt("2025-05-31T23:59:50Z");
+        let now = dt("2025-06-01T00:00:00Z");
+        let cached = CachedSeries {
+            covered_from: Some(covered),
+            newest: None,
+            last_fetch_at: Some(fetched),
+            ..CachedSeries::default()
+        };
+        // Dentro del TTL (30 s para 1 min) no se pide nada.
+        let plan = plan_cache_fetch(covered, &cached, Timeframe::Min1, false, now);
+        assert!(plan.is_empty());
+        // Pasado el TTL se busca desde un minuto antes de la última comprobación.
+        let later = dt("2025-06-01T00:05:00Z");
+        let plan = plan_cache_fetch(covered, &cached, Timeframe::Min1, false, later);
+        assert_eq!(plan.older, None);
+        assert_eq!(plan.newer_from, Some(dt("2025-05-31T23:58:50Z")));
     }
 }

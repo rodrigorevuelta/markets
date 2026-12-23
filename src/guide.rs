@@ -1,28 +1,66 @@
 //! Pestaña «Indicadores»: guía de referencia que explica qué es cada indicador,
 //! cómo se calcula, cómo interpretarlo y con qué color se dibuja en la gráfica.
 //!
-//! Los colores se importan de `chart` para que la guía y la leyenda de la
-//! gráfica no puedan desincronizarse.
+//! Los colores se toman de la paleta del tema activo para que la guía y la
+//! leyenda de la gráfica no puedan desincronizarse.
 
 use eframe::egui::{self, Color32, RichText, Stroke, Ui};
 
-use crate::chart::{
-    ATR_COLOR, BEAR, BOLLINGER_COLOR, BULL, EMA20_COLOR, EMA50_COLOR, GUIDE_COLOR, MACD_COLOR,
-    RSI_COLOR, SIGNAL_COLOR, SMA20_COLOR, SMA50_COLOR, SMA200_COLOR, STOCH_D_COLOR,
-    STOCH_K_COLOR, VOLUME_MA_COLOR, VWAP_COLOR,
-};
+use crate::theme::Palette;
 
-const PANEL: Color32 = Color32::from_rgb(0x18, 0x1d, 0x2b);
-const BORDER: Color32 = Color32::from_rgb(0x2a, 0x30, 0x40);
-const TEXT: Color32 = Color32::from_rgb(0xd1, 0xd4, 0xdc);
-const MUTED: Color32 = Color32::from_rgb(0x8b, 0x93, 0xa7);
-const SUBTLE: Color32 = Color32::from_rgb(0x6b, 0x77, 0x8f);
+/// Identificador de color de un indicador dentro de la paleta del tema.
+#[derive(Debug, Clone, Copy)]
+enum Swatch {
+    Sma20,
+    Sma50,
+    Sma200,
+    Ema20,
+    Ema50,
+    Bollinger,
+    Vwap,
+    VolumeMa,
+    Rsi,
+    Macd,
+    Signal,
+    StochK,
+    StochD,
+    Atr,
+    Guide,
+    Subtle,
+    Bull,
+    Bear,
+}
+
+impl Swatch {
+    fn color(self, pal: &Palette) -> Color32 {
+        match self {
+            Self::Sma20 => pal.sma20,
+            Self::Sma50 => pal.sma50,
+            Self::Sma200 => pal.sma200,
+            Self::Ema20 => pal.ema20,
+            Self::Ema50 => pal.ema50,
+            Self::Bollinger => pal.bollinger,
+            Self::Vwap => pal.vwap,
+            Self::VolumeMa => pal.volume_ma,
+            Self::Rsi => pal.rsi,
+            Self::Macd => pal.macd,
+            Self::Signal => pal.signal,
+            Self::StochK => pal.stoch_k,
+            Self::StochD => pal.stoch_d,
+            Self::Atr => pal.atr,
+            Self::Guide => pal.guide,
+            Self::Subtle => pal.subtle,
+            Self::Bull => pal.bull,
+            Self::Bear => pal.bear,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 enum Badge {
-    Line(Color32),
-    Dashed(Color32),
-    Bar(Color32),
+    Line(Swatch),
+    Dashed(Swatch),
+    Bar(Swatch),
 }
 
 struct Doc {
@@ -41,9 +79,9 @@ const DOCS: &[Doc] = &[
         name: "SMA 20 / 50 / 200",
         category: "Media móvil sobre el precio",
         badges: &[
-            Badge::Line(SMA20_COLOR),
-            Badge::Line(SMA50_COLOR),
-            Badge::Line(SMA200_COLOR),
+            Badge::Line(Swatch::Sma20),
+            Badge::Line(Swatch::Sma50),
+            Badge::Line(Swatch::Sma200),
         ],
         summary: "Media aritmética de los últimos 20, 50 o 200 cierres. Suaviza el ruido y muestra la dirección de la tendencia.",
         how: "SMA = (Cierre₁ + Cierre₂ + … + Cierreₙ) / n, con n = 20, 50 o 200. Cada vela nueva entra en la media y la más antigua sale, así que la línea se recalcula vela a vela.",
@@ -53,7 +91,7 @@ const DOCS: &[Doc] = &[
     Doc {
         name: "EMA 20 / 50",
         category: "Media móvil exponencial sobre el precio",
-        badges: &[Badge::Line(EMA20_COLOR), Badge::Line(EMA50_COLOR)],
+        badges: &[Badge::Line(Swatch::Ema20), Badge::Line(Swatch::Ema50)],
         summary: "Media ponderada que da más peso a los cierres recientes, por lo que gira antes que la SMA.",
         how: "EMA = (Cierre − EMA anterior) × k + EMA anterior, con k = 2 / (n + 1). Para n = 20, k ≈ 0,095; para n = 50, k ≈ 0,039. Las primeras n observaciones se resumen en una SMA que sirve de semilla.",
         reading: "Se usa igual que la SMA (dirección de tendencia, cruces y soportes/resistencias dinámicos), pero al reaccionar más rápido responde antes a los giros y también genera más señales falsas en mercados laterales. Un cruce EMA 20 sobre EMA 50 suele anticiparse al de las SMA equivalentes.",
@@ -62,7 +100,7 @@ const DOCS: &[Doc] = &[
     Doc {
         name: "Bandas de Bollinger (20, 2)",
         category: "Volatilidad sobre el precio",
-        badges: &[Badge::Line(BOLLINGER_COLOR), Badge::Dashed(BOLLINGER_COLOR)],
+        badges: &[Badge::Line(Swatch::Bollinger), Badge::Dashed(Swatch::Bollinger)],
         summary: "Tres líneas alrededor del precio: una media de 20 cierres (línea discontinua) y dos bandas situadas a ±2 desviaciones típicas de esa media.",
         how: "Banda media = SMA(20) de los cierres. Desviación típica σ = raíz de la media de las diferencias al cuadrado respecto a esa SMA (desviación poblacional). Banda superior = SMA + 2σ; banda inferior = SMA − 2σ.",
         reading: "Las bandas se ensanchan cuando aumenta la volatilidad y se estrechan (cuello de botella o «squeeze») cuando cae, lo que suele preceder a movimientos amplios. En rangos laterales el precio tiende a rebotar entre las bandas; en rupturas fuertes, cerrar por encima de la banda superior o por debajo de la inferior indica impulso, no necesariamente que vaya a girar. Un «walking the bands» (velas seguidas tocando una banda) describe una tendencia muy fuerte.",
@@ -71,7 +109,7 @@ const DOCS: &[Doc] = &[
     Doc {
         name: "VWAP",
         category: "Precio medio ponderado por volumen",
-        badges: &[Badge::Line(VWAP_COLOR)],
+        badges: &[Badge::Line(Swatch::Vwap)],
         summary: "Precio medio de todos los intercambios ponderado por el volumen de cada vela. Es la referencia habitual de los inversores institucionales en intradía.",
         how: "Precio típico = (Máximo + Mínimo + Cierre) / 3. VWAP = Σ(Precio típico × Volumen) / Σ(Volumen), acumulado desde la primera vela cargada hasta la actual.",
         reading: "Si el precio está por encima del VWAP, la media de los compradores del periodo está en ganancia (sesgo comprador); si está por debajo, ocurre lo contrario. Muchos operadores lo usan como nivel de referencia: compran cerca del VWAP en tendencias alcistas o venden en los rebotes hacia él en tendencias bajistas.",
@@ -82,9 +120,9 @@ const DOCS: &[Doc] = &[
         name: "Volumen y media 20",
         category: "Volumen",
         badges: &[
-            Badge::Bar(BULL),
-            Badge::Bar(BEAR),
-            Badge::Line(VOLUME_MA_COLOR),
+            Badge::Bar(Swatch::Bull),
+            Badge::Bar(Swatch::Bear),
+            Badge::Line(Swatch::VolumeMa),
         ],
         summary: "Número de acciones negociadas en cada vela, coloreado según sea alcista (verde) o bajista (rojo), y su media simple de 20 velas.",
         how: "Las barras representan el volumen de cada vela. La línea «Media 20» es la SMA de los últimos 20 volúmenes.",
@@ -96,8 +134,8 @@ const DOCS: &[Doc] = &[
         name: "RSI (14)",
         category: "Panel de momento",
         badges: &[
-            Badge::Line(RSI_COLOR),
-            Badge::Dashed(GUIDE_COLOR),
+            Badge::Line(Swatch::Rsi),
+            Badge::Dashed(Swatch::Guide),
         ],
         summary: "Índice de Fuerza Relativa de Wilder: un oscilador entre 0 y 100 que compara la magnitud de las subidas recientes con la de las bajadas.",
         how: "Se calculan las variaciones diarias; ganancia media y pérdida media de las últimas 14 velas se suavizan con el método de Wilder: media = (media anterior × 13 + valor actual) / 14. RS = ganancia media / pérdida media; RSI = 100 − 100 / (1 + RS).",
@@ -108,10 +146,10 @@ const DOCS: &[Doc] = &[
         name: "MACD (12, 26, 9)",
         category: "Panel de momento y tendencia",
         badges: &[
-            Badge::Line(MACD_COLOR),
-            Badge::Line(SIGNAL_COLOR),
-            Badge::Bar(BULL),
-            Badge::Bar(BEAR),
+            Badge::Line(Swatch::Macd),
+            Badge::Line(Swatch::Signal),
+            Badge::Bar(Swatch::Bull),
+            Badge::Bar(Swatch::Bear),
         ],
         summary: "Diferencia entre una EMA rápida (12) y una lenta (26), acompañada de una línea de señal (EMA de 9 periodos del MACD) y un histograma.",
         how: "MACD = EMA(12) − EMA(26). Señal = EMA(9) del MACD. Histograma = MACD − Señal (barras verdes si es positivo, rojas si es negativo).",
@@ -122,9 +160,9 @@ const DOCS: &[Doc] = &[
         name: "Estocástico (14, 3, 3)",
         category: "Panel de momento",
         badges: &[
-            Badge::Line(STOCH_K_COLOR),
-            Badge::Line(STOCH_D_COLOR),
-            Badge::Dashed(GUIDE_COLOR),
+            Badge::Line(Swatch::StochK),
+            Badge::Line(Swatch::StochD),
+            Badge::Dashed(Swatch::Guide),
         ],
         summary: "Oscilador entre 0 y 100 que mide dónde est\u{e1} el cierre dentro del rango de máximos y mínimos de las últimas 14 velas (versión lenta).",
         how: "%K bruto = 100 × (Cierre − Mínimo de 14) / (Máximo de 14 − Mínimo de 14). Después se suaviza con una SMA de 3 para obtener el %K lento (línea naranja), y el %D (línea azul) es una SMA de 3 del %K.",
@@ -134,7 +172,7 @@ const DOCS: &[Doc] = &[
     Doc {
         name: "ATR (14)",
         category: "Panel de volatilidad",
-        badges: &[Badge::Line(ATR_COLOR)],
+        badges: &[Badge::Line(Swatch::Atr)],
         summary: "Average True Range: mide cuánto se mueve el precio, en valor absoluto, por término medio; no indica dirección.",
         how: "Rango verdadero = mayor de: Máximo − Mínimo, |Máximo − Cierre anterior| y |Mínimo − Cierre anterior| (incluye huecos). El ATR es la media de los primeros 14 rangos verdaderos y después se suaviza con Wilder: ATR = (ATR anterior × 13 + rango verdadero) / 14.",
         reading: "Un ATR creciente indica que la volatilidad aumenta (movimientos más amplios y mayor riesgo); uno decreciente, que el mercado se calma. Sirve para dimensionar objetivos y stops: por ejemplo, colocar un stop a 1,5 o 2 veces el ATR del precio, o ajustar el tamaño de la posición para arriesgar siempre lo mismo. En caídas bruscas el ATR suele dispararse.",
@@ -144,7 +182,7 @@ const DOCS: &[Doc] = &[
     Doc {
         name: "Escala logarítmica",
         category: "Opción de la gráfica de precios",
-        badges: &[Badge::Line(SUBTLE)],
+        badges: &[Badge::Line(Swatch::Subtle)],
         summary: "En lugar de distancias verticales proporcionales a los dólares, cada intervalo representa la misma variación porcentual.",
         how: "El eje Y se transforma con log₁₀(precio). Una subida de 10 a 20 $ (100 %) ocupa la misma altura que una de 100 a 200 $ (también 100 %), mientras que en escala lineal la segunda ocuparía diez veces más.",
         reading: "Recomendada para rangos largos (1A, 5A) o activos muy volátiles: evita que los movimientos porcentuales pequeños a precios altos queden aplastados. En intradía suele ser indistinguible de la escala lineal.",
@@ -153,7 +191,7 @@ const DOCS: &[Doc] = &[
 ];
 
 /// Dibuja la pestaña de ayuda completa (con desplazamiento vertical).
-pub fn show(ui: &mut Ui) {
+pub fn show(ui: &mut Ui, pal: &Palette) {
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
@@ -162,7 +200,7 @@ pub fn show(ui: &mut Ui) {
                 RichText::new("Guía de indicadores")
                     .strong()
                     .size(22.0)
-                    .color(Color32::WHITE),
+                    .color(pal.heading),
             );
             ui.add_space(4.0);
             ui.label(
@@ -170,11 +208,11 @@ pub fn show(ui: &mut Ui) {
                     "Cada indicador se dibuja en la gráfica con un color fijo. La leyenda situada encima de cada panel muestra ese color, el nombre del indicador y su último valor. Activa o desactiva indicadores desde el menú «Indicadores» de la barra superior.",
                 )
                 .size(14.0)
-                .color(TEXT),
+                .color(pal.text),
             );
             ui.add_space(10.0);
 
-            legend_help_card(ui);
+            legend_help_card(ui, pal);
             ui.add_space(12.0);
 
             let mut last_category = "";
@@ -186,11 +224,11 @@ pub fn show(ui: &mut Ui) {
                         RichText::new(doc.category)
                             .strong()
                             .size(14.0)
-                            .color(MUTED),
+                            .color(pal.muted),
                     );
                     ui.add_space(4.0);
                 }
-                doc_card(ui, doc);
+                doc_card(ui, doc, pal);
                 ui.add_space(10.0);
             }
 
@@ -200,50 +238,50 @@ pub fn show(ui: &mut Ui) {
                     "Aviso: los indicadores se calculan solo con las velas cargadas en pantalla y tienen fines informativos; no constituyen asesoramiento financiero.",
                 )
                 .size(12.0)
-                .color(MUTED),
+                .color(pal.muted),
             );
             ui.add_space(8.0);
         });
 }
 
-fn legend_help_card(ui: &mut Ui) {
-    card_frame().show(ui, |ui| {
+fn legend_help_card(ui: &mut Ui, pal: &Palette) {
+    card_frame(pal).show(ui, |ui| {
         ui.label(
             RichText::new("Cómo leer la leyenda y la gráfica")
                 .strong()
                 .size(16.0)
-                .color(Color32::WHITE),
+                .color(pal.heading),
         );
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            badge(ui, Badge::Line(SMA20_COLOR));
+            badge(ui, Badge::Line(Swatch::Sma20), pal);
             ui.label(
                 RichText::new("Línea continua: indicador superpuesto o trazado del panel.")
                     .size(13.0)
-                    .color(TEXT),
+                    .color(pal.text),
             );
             ui.add_space(12.0);
-            badge(ui, Badge::Dashed(SUBTLE));
+            badge(ui, Badge::Dashed(Swatch::Subtle), pal);
             ui.label(
                 RichText::new("Línea discontinua: nivel de referencia o guía (por ejemplo 30/70 del RSI).")
                     .size(13.0)
-                    .color(TEXT),
+                    .color(pal.text),
             );
         });
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            badge(ui, Badge::Bar(BULL));
+            badge(ui, Badge::Bar(Swatch::Bull), pal);
             ui.label(
                 RichText::new("Verde: vela alcista, volumen alcista o histograma positivo.")
                     .size(13.0)
-                    .color(TEXT),
+                    .color(pal.text),
             );
             ui.add_space(12.0);
-            badge(ui, Badge::Bar(BEAR));
+            badge(ui, Badge::Bar(Swatch::Bear), pal);
             ui.label(
                 RichText::new("Rojo: vela bajista, volumen bajista o histograma negativo.")
                     .size(13.0)
-                    .color(TEXT),
+                    .color(pal.text),
             );
         });
         ui.add_space(6.0);
@@ -252,63 +290,70 @@ fn legend_help_card(ui: &mut Ui) {
                 "Pasa el ratón por cualquier gráfica para ver en el tooltip los valores exactos de la vela y de los indicadores activos en ese punto.",
             )
             .size(13.0)
-            .color(MUTED),
+            .color(pal.muted),
         );
     });
 }
 
-fn doc_card(ui: &mut Ui, doc: &Doc) {
-    card_frame().show(ui, |ui| {
+fn doc_card(ui: &mut Ui, doc: &Doc, pal: &Palette) {
+    card_frame(pal).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             for b in doc.badges {
-                badge(ui, *b);
+                badge(ui, *b, pal);
             }
             ui.label(
                 RichText::new(doc.name)
                     .strong()
                     .size(16.0)
-                    .color(Color32::WHITE),
+                    .color(pal.heading),
             );
         });
         ui.add_space(2.0);
-        ui.label(RichText::new(doc.summary).size(14.0).color(TEXT));
+        ui.label(RichText::new(doc.summary).size(14.0).color(pal.text));
         ui.add_space(6.0);
-        doc_line(ui, "Cómo se calcula", doc.how);
-        doc_line(ui, "Cómo interpretarlo", doc.reading);
-        doc_line(ui, "Conviene saber", doc.caution);
+        doc_line(ui, "Cómo se calcula", doc.how, pal);
+        doc_line(ui, "Cómo interpretarlo", doc.reading, pal);
+        doc_line(ui, "Conviene saber", doc.caution, pal);
     });
 }
 
-fn doc_line(ui: &mut Ui, label: &str, text: &str) {
+fn doc_line(ui: &mut Ui, label: &str, text: &str, pal: &Palette) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        ui.label(RichText::new(format!("{label}:")).strong().size(13.0).color(MUTED));
-        ui.label(RichText::new(text).size(13.0).color(TEXT));
+        ui.label(
+            RichText::new(format!("{label}:"))
+                .strong()
+                .size(13.0)
+                .color(pal.muted),
+        );
+        ui.label(RichText::new(text).size(13.0).color(pal.text));
     });
     ui.add_space(3.0);
 }
 
-fn card_frame() -> egui::Frame {
+fn card_frame(pal: &Palette) -> egui::Frame {
     egui::Frame::NONE
-        .fill(PANEL)
-        .stroke(Stroke::new(1.0, BORDER))
+        .fill(pal.panel)
+        .stroke(Stroke::new(1.0, pal.border))
         .corner_radius(8)
         .inner_margin(egui::Margin::symmetric(16, 12))
 }
 
 /// Muestra de color equivalente a la de la leyenda de la gráfica.
-fn badge(ui: &mut Ui, badge: Badge) {
+fn badge(ui: &mut Ui, badge: Badge, pal: &Palette) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(22.0, 12.0), egui::Sense::hover());
     let painter = ui.painter_at(rect);
     let y = rect.center().y;
     match badge {
-        Badge::Line(color) => {
+        Badge::Line(swatch) => {
+            let color = swatch.color(pal);
             painter.line_segment(
                 [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
                 Stroke::new(2.0, color),
             );
         }
-        Badge::Dashed(color) => {
+        Badge::Dashed(swatch) => {
+            let color = swatch.color(pal);
             let mut x = rect.left();
             while x < rect.right() {
                 let end = (x + 5.0).min(rect.right());
@@ -319,7 +364,8 @@ fn badge(ui: &mut Ui, badge: Badge) {
                 x += 8.0;
             }
         }
-        Badge::Bar(color) => {
+        Badge::Bar(swatch) => {
+            let color = swatch.color(pal);
             painter.rect_filled(
                 egui::Rect::from_center_size(rect.center(), egui::vec2(10.0, 10.0)),
                 1.0,

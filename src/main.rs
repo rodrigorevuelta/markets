@@ -11,6 +11,7 @@ mod indicators;
 mod model;
 mod storage;
 mod stream;
+mod theme;
 
 use eframe::egui;
 

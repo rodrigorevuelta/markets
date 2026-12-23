@@ -30,6 +30,9 @@ y la gráfica con [`egui_plot`](https://github.com/emilk/egui_plot).
 - **Pestaña «Indicadores»**: guía integrada que explica cada indicador (qué es,
   cómo se calcula, cómo interpretarlo y advertencias) usando los mismos colores
   que la gráfica.
+- **Tema oscuro y claro**: botón *Tema* en la barra superior para alternar entre
+  ambos; la elección se guarda entre sesiones y se aplica a toda la interfaz, la
+  gráfica y la guía.
 - **Buscador de símbolos** con autocompletado (por ticker o nombre de empresa):
   escribe en el campo *Símbolo* y elige una sugerencia.
 - **Watchlist** lateral: añade el símbolo actual, quita entradas o pulsa una para
@@ -41,10 +44,14 @@ y la gráfica con [`egui_plot`](https://github.com/emilk/egui_plot).
   automática e indicador de estado.
 - **Resumen del periodo**: último cierre, variación absoluta y porcentual, máximo,
   mínimo, volumen total y número de velas.
+- **Caché SQLite incremental**: las velas consultadas se guardan en una base de
+  datos local (`cache.db`). Al volver a pedir un símbolo o cambiar el rango se
+  muestra al instante lo ya descargado y **solo se piden a Alpaca los huecos que
+  faltan** (velas nuevas o un rango más antiguo); si la caché está fresca, no se
+  hace ninguna petición.
 - **Robustez**: reintentos automáticos ante límites de peticiones (429), errores
-  5xx y fallos de red; caché en disco que muestra la última descarga al instante
-  mientras se revalida; preferencias persistentes entre ejecuciones (símbolo,
-  temporalidad, rango, feed, watchlist, indicadores, opciones de Auto/En vivo).
+  5xx y fallos de red; preferencias persistentes entre ejecuciones (símbolo,
+  temporalidad, rango, feed, watchlist, indicadores, tema, opciones de Auto/En vivo).
 - **Auto (30 s)**: refresco incremental que pide solo las velas nuevas y las fusiona
   con las existentes sin perder el zoom.
 - Descarga en segundo plano: la interfaz nunca se bloquea mientras se consulta la API.
@@ -131,6 +138,7 @@ dependencias con optimizaciones para que la interfaz vaya fluida.
    escala logarítmica. El menú **Exportar** guarda un CSV o un PNG.
 7. La **watchlist** (panel izquierdo) guarda tus símbolos; pulsa uno para cargarlo.
    Puedes ocultarla con el botón *Watchlist* de la barra superior.
+8. Pulsa **Tema: Oscuro/Claro** para cambiar entre el tema oscuro y el claro.
 
 ## Estructura del proyecto
 
@@ -143,7 +151,8 @@ src/
 ├── format.rs     Formato de números y fechas en español.
 ├── guide.rs      Pestaña de ayuda que explica cada indicador.
 ├── indicators.rs Cálculo de SMA, EMA, Bollinger, VWAP, RSI, MACD, estocástico y ATR.
-├── storage.rs    Preferencias persistentes y caché en disco.
+├── storage.rs    Preferencias persistentes y caché SQLite de velas y activos.
+├── theme.rs      Paletas de los temas oscuro y claro y estilos de egui.
 ├── chart.rs      Dibujo de velas, volumen, indicadores y paneles con egui_plot.
 ├── stream.rs     Streaming en vivo por WebSocket (autenticación, trades, reconexión).
 ├── export.rs     Exportación a CSV y PNG.
@@ -167,15 +176,27 @@ src/
   HTTP 429, 500, 502, 503, 504 y errores de red; si el servidor envía `Retry-After`
   se respeta (con un tope de 10 s). Los errores definitivos (401, 403, 422…) no se
   reintentan.
-- **Caché**: archivos JSON en `%LOCALAPPDATA%\alpaca-chart\cache\bars` (en Windows)
-  con clave `SÍMBOLO_temporalidad_rango_feed_ajuste`. Al iniciar o cambiar de
-  consulta se pinta la caché si existe y la descarga la sustituye al llegar. La
-  lista de activos se guarda 24 h en `assets.json`.
+- **Caché SQLite**: base de datos `cache.db` en `%LOCALAPPDATA%\alpaca-chart\cache`
+  (Windows; `$XDG_CACHE_HOME/alpaca-chart` o `~/.cache/alpaca-chart` en el resto),
+  usando `rusqlite` con SQLite embebido (`bundled`). Las velas se agrupan por
+  serie `(símbolo, temporalidad, feed, ajuste)`, independientes del rango, con
+  clave primaria por instante UTC: las velas repetidas se actualizan (*upsert*) y
+  nunca se duplican. La tabla `series_meta` guarda el inicio de cobertura, la
+  última vela y la última revalidación de cada serie.
+- **Solo datos nuevos**: al cargar un rango, si la caché ya lo cubre y está fresca
+  (TTL según la temporalidad: 30 s en 1 min, 2 min en 5 min, 15 min en 1 h,
+  30 min en 1 día, 2 h en 1 semana…) no se hace ninguna petición. Si pasó el TTL
+  se pide solo desde la última vela guardada hasta ahora (actualizando la vela en
+  curso); si el rango pedido empieza antes de la cobertura, se pide solo ese hueco
+  anterior con el parámetro `end`. El botón **Actualizar** fuerza esa comprobación
+  incremental y **Auto (30 s)** sigue pidiendo solo las velas nuevas. La lista de
+  activos se guarda 24 h en la misma base de datos.
 - **Preferencias**: se guardan con el almacenamiento de `eframe` (junto a la
   geometría de la ventana) y se restauran al arrancar; la última vista se carga
   automáticamente.
-- **Auto**: pide desde `última vela − duración del timeframe` y fusiona por instante
-  de inicio (las velas nuevas reemplazan a las antiguas).
+- **Auto**: pide desde `última vela − duración del timeframe`, fusiona por instante
+  de inicio (las velas nuevas reemplazan a las antiguas) y actualiza la caché
+  SQLite.
 - **Streaming**: WebSocket `wss://stream.data.alpaca.markets/v2/{iex|sip}`; tras
   autenticarse se suscribe a `trades` del símbolo. Cada operación actualiza la última
   vela o abre una nueva si cambia de periodo. Si la conexión se cae se reintenta cada

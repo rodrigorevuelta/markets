@@ -2,17 +2,21 @@
 //! y de la lista de activos.
 //!
 //! Las preferencias se guardan con el almacenamiento de `eframe` (el mismo que
-//! recuerda el tamaño y la posición de la ventana). La caché son archivos JSON
-//! en el directorio de datos locales del usuario.
+//! recuerda el tamaño y la posición de la ventana). La caché es una base de
+//! datos SQLite (`cache.db`) en el directorio de datos locales del usuario.
 
 use std::env;
 use std::fs;
 use std::path::PathBuf;
+use std::time::Duration as StdDuration;
 
+use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, Utc};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{AssetInfo, Candle, Feed, RangePreset, Timeframe};
+use crate::theme::ThemeChoice;
 
 /// Clave con la que `eframe` guarda las preferencias de la aplicación.
 pub const SETTINGS_KEY: &str = "alpaca_chart_settings_v1";
@@ -69,6 +73,7 @@ pub struct Settings {
     pub watchlist: Vec<String>,
     pub show_watchlist: bool,
     pub indicators: IndicatorSettings,
+    pub theme: ThemeChoice,
 }
 
 impl Default for Settings {
@@ -91,6 +96,7 @@ impl Default for Settings {
             ],
             show_watchlist: true,
             indicators: IndicatorSettings::default(),
+            theme: ThemeChoice::Dark,
         }
     }
 }
@@ -129,17 +135,23 @@ pub fn clean_symbol(input: &str) -> Option<String> {
 }
 
 // ------------------------------------------------------------------ caché ----
+//
+// La caché es una base de datos SQLite (`cache.db`) con una serie de velas por
+// `(símbolo, temporalidad, feed, ajuste)`, independiente del rango que se esté
+// mostrando. Así, cambiar de rango reutiliza las velas ya descargadas y solo se
+// piden a Alpaca los huecos que falten.
 
-#[derive(Debug, Serialize, Deserialize)]
-struct CachedBars {
-    fetched_at: DateTime<Utc>,
-    candles: Vec<Candle>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct CachedAssets {
-    fetched_at: DateTime<Utc>,
-    assets: Vec<AssetInfo>,
+/// Velas guardadas para una serie y metadatos de cobertura de la serie completa.
+#[derive(Debug, Default, Clone)]
+pub struct CachedSeries {
+    /// Velas de la serie con `t >= from`, en orden ascendente.
+    pub candles: Vec<Candle>,
+    /// Inicio más antiguo que se ha descargado correctamente para la serie.
+    pub covered_from: Option<DateTime<Utc>>,
+    /// Vela más reciente guardada de toda la serie.
+    pub newest: Option<DateTime<Utc>>,
+    /// Momento UTC de la última descarga correcta (aunque no trajera velas nuevas).
+    pub last_fetch_at: Option<DateTime<Utc>>,
 }
 
 /// Directorio de caché de la aplicación (`%LOCALAPPDATA%\alpaca-chart\cache` en
@@ -160,120 +172,245 @@ pub fn cache_dir() -> Option<PathBuf> {
     }
 }
 
-fn sanitize_file_part(value: &str) -> String {
-    value
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
+const CACHE_SCHEMA: &str = "
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+
+CREATE TABLE IF NOT EXISTS bars (
+    symbol     TEXT    NOT NULL,
+    timeframe  TEXT    NOT NULL,
+    feed       TEXT    NOT NULL,
+    adjustment TEXT    NOT NULL,
+    ts         INTEGER NOT NULL,
+    open       REAL    NOT NULL,
+    high       REAL    NOT NULL,
+    low        REAL    NOT NULL,
+    close      REAL    NOT NULL,
+    volume     REAL    NOT NULL,
+    trades     INTEGER,
+    vwap       REAL,
+    PRIMARY KEY (symbol, timeframe, feed, adjustment, ts)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS series_meta (
+    symbol       TEXT    NOT NULL,
+    timeframe    TEXT    NOT NULL,
+    feed         TEXT    NOT NULL,
+    adjustment   TEXT    NOT NULL,
+    covered_from INTEGER NOT NULL,
+    oldest_ts    INTEGER,
+    newest_ts    INTEGER,
+    last_fetch_at INTEGER NOT NULL,
+    PRIMARY KEY (symbol, timeframe, feed, adjustment)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS assets_cache (
+    id         INTEGER PRIMARY KEY CHECK (id = 1),
+    fetched_at INTEGER NOT NULL,
+    payload    TEXT    NOT NULL
+);
+";
+
+/// Abre (y crea si hace falta) la base de datos de la caché.
+fn open_cache() -> Result<Connection> {
+    let dir = cache_dir().context("no se pudo determinar el directorio de caché")?;
+    fs::create_dir_all(&dir)
+        .with_context(|| format!("no se pudo crear el directorio de caché {}", dir.display()))?;
+    let conn = Connection::open(dir.join("cache.db")).context("no se pudo abrir la caché SQLite")?;
+    conn.busy_timeout(StdDuration::from_secs(3))?;
+    conn.execute_batch(CACHE_SCHEMA)?;
+    Ok(conn)
 }
 
-fn bars_cache_path(
-    symbol: &str,
-    timeframe: Timeframe,
-    range: RangePreset,
-    feed: Feed,
-    adjustment: &str,
-) -> Option<PathBuf> {
-    let file = format!(
-        "{}_{}_{}_{}_{}.json",
-        sanitize_file_part(&symbol.to_ascii_uppercase()),
-        timeframe.key(),
-        range.key(),
-        feed.key(),
-        sanitize_file_part(adjustment),
-    );
-    cache_dir().map(|dir| dir.join("bars").join(file))
+fn dt_from_ts(ts: i64) -> Option<DateTime<Utc>> {
+    DateTime::from_timestamp(ts, 0)
 }
 
-/// Lee las velas guardadas en caché para una consulta concreta.
+fn dt_or_epoch(ts: i64) -> DateTime<Utc> {
+    dt_from_ts(ts).unwrap_or_else(|| DateTime::from_timestamp(0, 0).expect("epoch válido"))
+}
+
+/// Lee de la caché las velas de una serie con `t >= from`, junto con sus
+/// metadatos de cobertura. Si la serie no existe devuelve un `CachedSeries` vacío.
 pub fn load_bars(
     symbol: &str,
     timeframe: Timeframe,
-    range: RangePreset,
     feed: Feed,
     adjustment: &str,
-) -> Option<(DateTime<Utc>, Vec<Candle>)> {
-    let path = bars_cache_path(symbol, timeframe, range, feed, adjustment)?;
-    let bytes = fs::read(path).ok()?;
-    let cached: CachedBars = serde_json::from_slice(&bytes).ok()?;
-    if cached.candles.is_empty() {
-        return None;
+    from: DateTime<Utc>,
+) -> Result<CachedSeries> {
+    let symbol = symbol.trim().to_ascii_uppercase();
+    let conn = open_cache()?;
+
+    let meta: Option<(i64, Option<i64>, Option<i64>, i64)> = conn
+        .query_row(
+            "SELECT covered_from, oldest_ts, newest_ts, last_fetch_at
+             FROM series_meta
+             WHERE symbol = ?1 AND timeframe = ?2 AND feed = ?3 AND adjustment = ?4",
+            params![symbol, timeframe.key(), feed.key(), adjustment],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+
+    let (covered_from, newest, last_fetch_at) = match meta {
+        Some((covered, _old, new, fetched)) => (
+            dt_from_ts(covered),
+            new.and_then(dt_from_ts),
+            dt_from_ts(fetched),
+        ),
+        None => (None, None, None),
+    };
+
+    let mut stmt = conn.prepare(
+        "SELECT ts, open, high, low, close, volume, trades, vwap
+         FROM bars
+         WHERE symbol = ?1 AND timeframe = ?2 AND feed = ?3 AND adjustment = ?4 AND ts >= ?5
+         ORDER BY ts ASC",
+    )?;
+    let rows = stmt.query_map(
+        params![symbol, timeframe.key(), feed.key(), adjustment, from.timestamp()],
+        |row| {
+            let ts: i64 = row.get(0)?;
+            let trades: Option<i64> = row.get(6)?;
+            Ok(Candle {
+                t: dt_or_epoch(ts),
+                o: row.get(1)?,
+                h: row.get(2)?,
+                l: row.get(3)?,
+                c: row.get(4)?,
+                v: row.get(5)?,
+                n: trades.map(|n| n.max(0) as u64),
+                vw: row.get(7)?,
+            })
+        },
+    )?;
+    let mut candles = Vec::new();
+    for candle in rows {
+        candles.push(candle?);
     }
-    Some((cached.fetched_at, cached.candles))
+
+    Ok(CachedSeries {
+        candles,
+        covered_from,
+        newest,
+        last_fetch_at,
+    })
 }
 
-/// Guarda las velas en caché de forma atómica (archivo temporal + renombrado).
-pub fn save_bars(
+/// Inserta o actualiza las velas descargadas en la caché y actualiza la
+/// cobertura de la serie. `query_start` es el inicio de la petición a Alpaca
+/// (para ampliar la cobertura hacia atrás); `fetched_at` marca la última
+/// revalidación aunque `candles` esté vacío.
+pub fn upsert_bars(
     symbol: &str,
     timeframe: Timeframe,
-    range: RangePreset,
     feed: Feed,
     adjustment: &str,
+    query_start: DateTime<Utc>,
     fetched_at: DateTime<Utc>,
     candles: &[Candle],
-) -> std::io::Result<()> {
-    let Some(path) = bars_cache_path(symbol, timeframe, range, feed, adjustment) else {
-        return Ok(());
-    };
-    let Some(parent) = path.parent() else {
-        return Ok(());
-    };
-    fs::create_dir_all(parent)?;
-    let cached = CachedBars {
-        fetched_at,
-        candles: candles.to_vec(),
-    };
-    let bytes = serde_json::to_vec(&cached)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    write_atomically(&path, &bytes)
-}
+) -> Result<()> {
+    let symbol = symbol.trim().to_ascii_uppercase();
+    let mut conn = open_cache()?;
+    let tx = conn.transaction()?;
 
-fn write_atomically(path: &PathBuf, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    fs::write(&tmp, bytes)?;
-    // En Windows `rename` falla si el destino ya existe.
-    if path.exists() {
-        let _ = fs::remove_file(path);
-    }
-    match fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            let _ = fs::remove_file(&tmp);
-            Err(e)
+    {
+        let mut stmt = tx.prepare(
+            "INSERT INTO bars
+                 (symbol, timeframe, feed, adjustment, ts, open, high, low, close, volume, trades, vwap)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(symbol, timeframe, feed, adjustment, ts) DO UPDATE SET
+                 open = excluded.open,
+                 high = excluded.high,
+                 low = excluded.low,
+                 close = excluded.close,
+                 volume = excluded.volume,
+                 trades = excluded.trades,
+                 vwap = excluded.vwap",
+        )?;
+        for c in candles {
+            stmt.execute(params![
+                symbol,
+                timeframe.key(),
+                feed.key(),
+                adjustment,
+                c.t.timestamp(),
+                c.o,
+                c.h,
+                c.l,
+                c.c,
+                c.v,
+                c.n.map(|n| n as i64),
+                c.vw,
+            ])?;
         }
     }
+
+    // `oldest`/`newest` se recalculan sobre la tabla para que sigan siendo
+    // exactos tras fusionar velas de distintos huecos.
+    let (oldest_ts, newest_ts): (Option<i64>, Option<i64>) = tx.query_row(
+        "SELECT MIN(ts), MAX(ts) FROM bars
+         WHERE symbol = ?1 AND timeframe = ?2 AND feed = ?3 AND adjustment = ?4",
+        params![symbol, timeframe.key(), feed.key(), adjustment],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+
+    tx.execute(
+        "INSERT INTO series_meta
+             (symbol, timeframe, feed, adjustment, covered_from, oldest_ts, newest_ts, last_fetch_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(symbol, timeframe, feed, adjustment) DO UPDATE SET
+             covered_from = MIN(series_meta.covered_from, excluded.covered_from),
+             oldest_ts = excluded.oldest_ts,
+             newest_ts = excluded.newest_ts,
+             last_fetch_at = excluded.last_fetch_at",
+        params![
+            symbol,
+            timeframe.key(),
+            feed.key(),
+            adjustment,
+            query_start.timestamp(),
+            oldest_ts,
+            newest_ts,
+            fetched_at.timestamp(),
+        ],
+    )?;
+
+    tx.commit()?;
+    Ok(())
 }
 
 /// Lista de activos guardada en caché si tiene menos de `max_age`.
 pub fn load_assets(max_age: Duration) -> Option<Vec<AssetInfo>> {
-    let path = cache_dir()?.join("assets.json");
-    let bytes = fs::read(path).ok()?;
-    let cached: CachedAssets = serde_json::from_slice(&bytes).ok()?;
-    if Utc::now().signed_duration_since(cached.fetched_at) > max_age {
+    let conn = open_cache().ok()?;
+    let row: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT fetched_at, payload FROM assets_cache WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .ok()?;
+    let (fetched_at, payload) = row?;
+    let fetched_at = dt_from_ts(fetched_at)?;
+    if Utc::now().signed_duration_since(fetched_at) > max_age {
         return None;
     }
-    Some(cached.assets)
+    serde_json::from_str(&payload).ok()
 }
 
-/// Guarda la lista de activos en caché.
-pub fn save_assets(fetched_at: DateTime<Utc>, assets: &[AssetInfo]) -> std::io::Result<()> {
-    let Some(dir) = cache_dir() else {
-        return Ok(());
-    };
-    fs::create_dir_all(&dir)?;
-    let cached = CachedAssets {
-        fetched_at,
-        assets: assets.to_vec(),
-    };
-    let bytes = serde_json::to_vec(&cached)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    write_atomically(&dir.join("assets.json"), &bytes)
+/// Guarda la lista de activos en la caché SQLite.
+pub fn save_assets(fetched_at: DateTime<Utc>, assets: &[AssetInfo]) -> Result<()> {
+    let conn = open_cache()?;
+    let payload = serde_json::to_string(assets)?;
+    conn.execute(
+        "INSERT INTO assets_cache (id, fetched_at, payload) VALUES (1, ?1, ?2)
+         ON CONFLICT(id) DO UPDATE SET
+             fetched_at = excluded.fetched_at,
+             payload = excluded.payload",
+        params![fetched_at.timestamp(), payload],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -325,67 +462,145 @@ mod tests {
         assert!(back.indicators.sma20);
     }
 
+    fn test_candle(ts: &str, close: f64) -> Candle {
+        Candle {
+            t: ts.parse().unwrap(),
+            o: 10.0,
+            h: 11.0,
+            l: 9.0,
+            c: close,
+            v: 1000.0,
+            n: Some(5),
+            vw: Some(10.2),
+        }
+    }
+
     #[test]
-    fn cache_roundtrip_uses_isolated_directory() {
+    fn sqlite_cache_roundtrip_upserts_and_tracks_coverage() {
         // No se usa el directorio real del usuario: se apunta a uno temporal.
         let dir = env::temp_dir().join(format!("alpaca-chart-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         // SAFETY: test con una única variable de entorno propia.
         unsafe { env::set_var("ALPACA_CHART_CACHE_DIR", &dir) };
 
-        let candle = Candle {
-            t: "2025-01-02T05:00:00Z".parse().unwrap(),
-            o: 10.0,
-            h: 11.0,
-            l: 9.0,
-            c: 10.5,
-            v: 1000.0,
-            n: Some(5),
-            vw: Some(10.2),
-        };
-        let fetched = "2025-01-02T06:00:00Z".parse().unwrap();
-        save_bars(
+        let range_start: DateTime<Utc> = "2025-01-01T00:00:00Z".parse().unwrap();
+        let candle = test_candle("2025-01-02T05:00:00Z", 10.5);
+        let fetched: DateTime<Utc> = "2025-01-02T06:00:00Z".parse().unwrap();
+        upsert_bars(
             "aapl",
             Timeframe::Day1,
-            RangePreset::M6,
             Feed::Auto,
             "split",
+            range_start,
             fetched,
-            &[candle],
+            &[candle.clone()],
         )
         .unwrap();
-        let (at, bars) = load_bars(
+
+        let cached = load_bars(
             "AAPL",
             Timeframe::Day1,
-            RangePreset::M6,
             Feed::Auto,
             "split",
+            range_start,
         )
         .unwrap();
-        assert_eq!(at, fetched);
-        assert_eq!(bars.len(), 1);
-        assert_eq!(bars[0].c, 10.5);
+        assert_eq!(cached.candles.len(), 1);
+        assert_eq!(cached.candles[0].c, 10.5);
+        assert_eq!(cached.candles[0].n, Some(5));
+        assert_eq!(cached.candles[0].vw, Some(10.2));
+        assert_eq!(cached.covered_from, Some(range_start));
+        assert_eq!(cached.newest, Some(candle.t));
+        assert_eq!(cached.last_fetch_at, Some(fetched));
+
+        // Pedir desde más tarde no devuelve velas, pero sí los metadatos.
+        let later = load_bars(
+            "AAPL",
+            Timeframe::Day1,
+            Feed::Auto,
+            "split",
+            "2025-01-03T00:00:00Z".parse().unwrap(),
+        )
+        .unwrap();
+        assert!(later.candles.is_empty());
+        assert_eq!(later.covered_from, Some(range_start));
+        assert_eq!(later.newest, Some(candle.t));
+
+        // Un refresco incremental actualiza la vela en curso y añade una nueva,
+        // sin perder el inicio de cobertura más antiguo.
+        let mut updated = candle.clone();
+        updated.c = 10.9;
+        let next = test_candle("2025-01-03T05:00:00Z", 11.2);
+        let fetched2: DateTime<Utc> = "2025-01-03T06:00:00Z".parse().unwrap();
+        upsert_bars(
+            "AAPL",
+            Timeframe::Day1,
+            Feed::Auto,
+            "split",
+            candle.t,
+            fetched2,
+            &[updated, next.clone()],
+        )
+        .unwrap();
+        let cached = load_bars(
+            "AAPL",
+            Timeframe::Day1,
+            Feed::Auto,
+            "split",
+            range_start,
+        )
+        .unwrap();
+        assert_eq!(cached.candles.len(), 2);
+        assert_eq!(cached.candles[0].c, 10.9);
+        assert_eq!(cached.candles[1].c, 11.2);
+        assert_eq!(cached.covered_from, Some(range_start));
+        assert_eq!(cached.newest, Some(next.t));
+        assert_eq!(cached.last_fetch_at, Some(fetched2));
+
+        // Una respuesta vacía también actualiza la última revalidación.
+        let fetched3: DateTime<Utc> = "2025-01-03T07:00:00Z".parse().unwrap();
+        upsert_bars(
+            "AAPL",
+            Timeframe::Day1,
+            Feed::Auto,
+            "split",
+            next.t,
+            fetched3,
+            &[],
+        )
+        .unwrap();
+        let cached = load_bars(
+            "AAPL",
+            Timeframe::Day1,
+            Feed::Auto,
+            "split",
+            range_start,
+        )
+        .unwrap();
+        assert_eq!(cached.candles.len(), 2);
+        assert_eq!(cached.last_fetch_at, Some(fetched3));
+
         // Otra combinación no debe existir.
-        assert!(
-            load_bars(
-                "MSFT",
-                Timeframe::Day1,
-                RangePreset::M6,
-                Feed::Auto,
-                "split"
-            )
-            .is_none()
-        );
-        assert!(
-            load_bars(
-                "AAPL",
-                Timeframe::Hour1,
-                RangePreset::M6,
-                Feed::Auto,
-                "split"
-            )
-            .is_none()
-        );
+        let other = load_bars(
+            "MSFT",
+            Timeframe::Day1,
+            Feed::Auto,
+            "split",
+            range_start,
+        )
+        .unwrap();
+        assert!(other.covered_from.is_none());
+        assert!(other.candles.is_empty());
+        let other = load_bars(
+            "AAPL",
+            Timeframe::Hour1,
+            Feed::Auto,
+            "split",
+            range_start,
+        )
+        .unwrap();
+        assert!(other.covered_from.is_none());
+        assert!(other.candles.is_empty());
 
         let assets = vec![AssetInfo {
             symbol: "AAPL".into(),

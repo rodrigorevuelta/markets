@@ -476,8 +476,8 @@ pub fn show(
         ))
     };
 
-    let axes_group = egui::Id::new("alpaca_chart_axes");
-    let cursor_group = egui::Id::new("alpaca_chart_cursor");
+    let axes_group = egui::Id::new("markets_axes");
+    let cursor_group = egui::Id::new("markets_cursor");
 
     // Solo la gráfica que queda más abajo muestra las etiquetas de fecha.
     let show_x_on_volume = extras == 0;

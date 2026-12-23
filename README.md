@@ -1,4 +1,4 @@
-# Alpaca Chart
+# Markets
 
 Aplicación de escritorio nativa en Rust que descarga cotizaciones históricas de
 [Alpaca](https://alpaca.markets) y las muestra como **gráfico interactivo de velas
@@ -27,6 +27,13 @@ y la gráfica con [`egui_plot`](https://github.com/emilk/egui_plot).
 - **Leyenda con colores**: encima de cada gráfica se muestra el color, el nombre
   y el último valor de cada indicador activo, además de las velas alcistas y
   bajistas y las guías discontinuas.
+- **Pestaña «Cartera»**: registra tus compras indicando símbolo, títulos y fecha
+  de adquisición (con resolución automática del precio de cierre histórico en esa
+  fecha desde Alpaca, o precio de compra y comisión manuales). Calcula el capital
+  invertido, el valor bruto actual y el **valor neto descontando los impuestos en
+  España** (tramos progresivos de la Base del Ahorro del IRPF: 19 %, 21 %, 23 %,
+  27 % y 30 %, con compensación de ganancias y pérdidas, vista por lotes FIFO o
+  agrupada por empresa, tipo de cambio USD → EUR configurable y exportación a CSV).
 - **Pestaña «Indicadores»**: guía integrada que explica cada indicador (qué es,
   cómo se calcula, cómo interpretarlo y advertencias) usando los mismos colores
   que la gráfica.
@@ -112,7 +119,7 @@ incluido en `.gitignore`.
 | `ALPACA_DATA_BASE_URL` | No | `https://data.alpaca.markets` | URL base de la API de datos (velas). |
 | `ALPACA_TRADING_BASE_URL` | No | `https://paper-api.alpaca.markets` | URL base de la API de negociación (lista de activos del buscador). |
 | `ALPACA_STREAM_URL` | No | `wss://stream.data.alpaca.markets/v2` | WebSocket de datos en vivo; se le añade `/iex` o `/sip`. |
-| `ALPACA_CHART_CACHE_DIR` | No | carpeta de datos locales del usuario | Carpeta donde se guarda la caché de velas y activos. |
+| `MARKETS_CACHE_DIR` | No | carpeta de datos locales del usuario | Carpeta donde se guarda la caché de velas y activos. |
 
 ## Ejecución
 
@@ -151,7 +158,8 @@ src/
 ├── format.rs     Formato de números y fechas en español.
 ├── guide.rs      Pestaña de ayuda que explica cada indicador.
 ├── indicators.rs Cálculo de SMA, EMA, Bollinger, VWAP, RSI, MACD, estocástico y ATR.
-├── storage.rs    Preferencias persistentes y caché SQLite de velas y activos.
+├── portfolio.rs  Pestaña «Cartera»: lotes de compra, cotización por fecha e IRPF España.
+├── storage.rs    Preferencias persistentes, base de datos de cartera y caché SQLite.
 ├── theme.rs      Paletas de los temas oscuro y claro y estilos de egui.
 ├── chart.rs      Dibujo de velas, volumen, indicadores y paneles con egui_plot.
 ├── stream.rs     Streaming en vivo por WebSocket (autenticación, trades, reconexión).
@@ -176,8 +184,8 @@ src/
   HTTP 429, 500, 502, 503, 504 y errores de red; si el servidor envía `Retry-After`
   se respeta (con un tope de 10 s). Los errores definitivos (401, 403, 422…) no se
   reintentan.
-- **Caché SQLite**: base de datos `cache.db` en `%LOCALAPPDATA%\alpaca-chart\cache`
-  (Windows; `$XDG_CACHE_HOME/alpaca-chart` o `~/.cache/alpaca-chart` en el resto),
+- **Caché SQLite**: base de datos `cache.db` en `%LOCALAPPDATA%\markets\cache`
+  (Windows; `$XDG_CACHE_HOME/markets` o `~/.cache/markets` en el resto),
   usando `rusqlite` con SQLite embebido (`bundled`). Las velas se agrupan por
   serie `(símbolo, temporalidad, feed, ajuste)`, independientes del rango, con
   clave primaria por instante UTC: las velas repetidas se actualizan (*upsert*) y

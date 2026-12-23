@@ -19,6 +19,7 @@ use crate::format::{
     self, fmt_datetime_local, fmt_decimal, fmt_pct, fmt_signed, fmt_volume_compact,
 };
 use crate::model::{AssetInfo, Candle, Feed, RangePreset, Summary, Timeframe, summarize};
+use crate::portfolio::{PortfolioAction, PortfolioState};
 use crate::storage::{self, CachedSeries, Settings, clean_symbol};
 use crate::stream::{self, StreamEvent, StreamHandle, StreamStatus};
 use crate::theme::{self, Palette};
@@ -128,7 +129,15 @@ fn plan_cache_fetch(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MainTab {
     Chart,
+    Portfolio,
     Guide,
+}
+
+#[derive(Debug)]
+struct PortfolioFetchUpdate {
+    sync_id: u64,
+    symbol: String,
+    result: Result<Vec<Candle>, String>,
 }
 
 #[derive(Debug)]
@@ -158,7 +167,7 @@ struct ChartData {
     from_cache: bool,
 }
 
-pub struct AlpacaChartApp {
+pub struct MarketsApp {
     // Configuración y red
     config: Option<Config>,
     setup_error: Option<String>,
@@ -208,13 +217,20 @@ pub struct AlpacaChartApp {
 
     // Exportación a PNG (ruta elegida y momento de la petición)
     pending_png: Option<(PathBuf, Instant)>,
+
+    // Cartera de inversiones e impuestos (España)
+    portfolio: PortfolioState,
+    portfolio_tx: Sender<PortfolioFetchUpdate>,
+    portfolio_rx: Receiver<PortfolioFetchUpdate>,
+    portfolio_sync_seq: u64,
 }
 
-impl AlpacaChartApp {
+impl MarketsApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let (tx, rx) = mpsc::channel();
         let (assets_tx, assets_rx) = mpsc::channel();
         let (stream_tx, stream_rx) = mpsc::channel();
+        let (portfolio_tx, portfolio_rx) = mpsc::channel();
 
         let stored: Option<Settings> = cc
             .storage
@@ -281,7 +297,7 @@ impl AlpacaChartApp {
             auto_refresh: settings.auto_refresh,
             live: settings.live,
             settings,
-            tab: MainTab::Chart,
+            tab: MainTab::Portfolio,
             loading: false,
             request_seq: 0,
             active_request: None,
@@ -303,9 +319,14 @@ impl AlpacaChartApp {
             stream_symbol: None,
             stream_feed: None,
             pending_png: None,
+            portfolio: PortfolioState::load_or_default(),
+            portfolio_tx,
+            portfolio_rx,
+            portfolio_sync_seq: 0,
         };
 
-        // Carga inicial: lo último que se estaba viendo (o los valores por defecto).
+        // Carga inicial: lo último que se estaba viendo (o los valores por defecto)
+        // y sincronización en segundo plano de los precios de la cartera.
         if app.client.is_some() {
             app.request_load(
                 &cc.egui_ctx,
@@ -315,6 +336,7 @@ impl AlpacaChartApp {
                 app.feed,
                 false,
             );
+            app.sync_portfolio_prices(&cc.egui_ctx, false);
         }
         app
     }
@@ -590,6 +612,152 @@ impl AlpacaChartApp {
                 }
             }
         }
+
+        while let Ok(update) = self.portfolio_rx.try_recv() {
+            if let Some(entry) = self.portfolio.series.get_mut(&update.symbol) {
+                match update.result {
+                    Ok(candles) => {
+                        entry.candles = candles;
+                        entry.error = None;
+                        if update.sync_id == self.portfolio_sync_seq {
+                            entry.loading = false;
+                        }
+                    }
+                    Err(msg) => {
+                        if update.sync_id == self.portfolio_sync_seq {
+                            entry.loading = false;
+                            entry.error = Some(msg);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sincroniza las velas diarias de todos los símbolos de la cartera (desde unos
+    /// días antes de la primera compra de cada símbolo hasta hoy) reutilizando la
+    /// caché SQLite y pidiendo a Alpaca solo los huecos necesarios.
+    fn sync_portfolio_prices(&mut self, ctx: &egui::Context, force_refresh: bool) {
+        let earliest = self.portfolio.earliest_date_by_symbol();
+        self.portfolio
+            .series
+            .retain(|sym, _| earliest.contains_key(sym));
+        if earliest.is_empty() {
+            return;
+        }
+
+        self.portfolio_sync_seq += 1;
+        let sync_id = self.portfolio_sync_seq;
+        let now = Utc::now();
+        let feed = self.feed;
+        let adjustment = self.adjustment();
+
+        let mut jobs: Vec<(String, DateTime<Utc>, Vec<Candle>, FetchPlan)> = Vec::new();
+
+        for (symbol, min_date) in earliest {
+            let padded_date = min_date - ChronoDuration::days(12);
+            let range_start = padded_date
+                .and_hms_opt(0, 0, 0)
+                .map(|dt| dt.and_utc())
+                .unwrap_or(now - ChronoDuration::days(365));
+
+            let cached =
+                storage::load_bars(&symbol, Timeframe::Day1, feed, &adjustment, range_start)
+                    .unwrap_or_default();
+            let plan = plan_cache_fetch(range_start, &cached, Timeframe::Day1, force_refresh, now);
+
+            let needs_network = !plan.is_empty() && self.client.is_some();
+            let entry = self.portfolio.series.entry(symbol.clone()).or_default();
+            if !cached.candles.is_empty() || entry.candles.is_empty() {
+                entry.candles = cached.candles.clone();
+            }
+            entry.loading = needs_network;
+            if needs_network {
+                entry.error = None;
+                jobs.push((symbol, range_start, cached.candles, plan));
+            }
+        }
+
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        if jobs.is_empty() {
+            return;
+        }
+
+        let tx = self.portfolio_tx.clone();
+        let ctx_bg = ctx.clone();
+        thread::spawn(move || {
+            for (symbol, range_start, cached_in_range, plan) in jobs {
+                let mut fetched: Vec<Candle> = Vec::new();
+                let mut first_error: Option<String> = None;
+
+                for (start, end) in plan.steps() {
+                    let query = BarsQuery {
+                        symbol: &symbol,
+                        timeframe: Timeframe::Day1,
+                        start,
+                        end,
+                        feed,
+                        adjustment: &adjustment,
+                    };
+                    match client.fetch_bars(&query) {
+                        Ok(candles) => {
+                            let _ = storage::upsert_bars(
+                                &symbol,
+                                Timeframe::Day1,
+                                feed,
+                                &adjustment,
+                                start,
+                                Utc::now(),
+                                &candles,
+                            );
+                            fetched.extend(candles);
+                        }
+                        Err(e) => {
+                            if first_error.is_none() {
+                                first_error = Some(format!("{e:#}"));
+                            }
+                        }
+                    }
+                }
+
+                let result = match first_error {
+                    Some(err) => Err(err),
+                    None => {
+                        let mut candles = merge_candles(&cached_in_range, &fetched);
+                        candles.retain(|c| c.t >= range_start);
+                        Ok(candles)
+                    }
+                };
+                let _ = tx.send(PortfolioFetchUpdate {
+                    sync_id,
+                    symbol,
+                    result,
+                });
+                ctx_bg.request_repaint();
+            }
+        });
+    }
+
+    /// Precios más recientes disponibles en memoria (p. ej. si el usuario tiene
+    /// abierto el streaming en vivo de uno de los símbolos de su cartera).
+    fn live_prices_map(&self) -> BTreeMap<String, f64> {
+        let mut map = BTreeMap::new();
+        if let Some(d) = &self.data
+            && let Some(last_chart) = d.candles.last()
+        {
+            let newer_than_daily = self
+                .portfolio
+                .series
+                .get(&d.symbol)
+                .and_then(|s| s.candles.last())
+                .is_none_or(|last_daily| last_chart.t >= last_daily.t);
+            if newer_than_daily {
+                map.insert(d.symbol.clone(), last_chart.c);
+            }
+        }
+        map
     }
 
     /// Si "Auto" está activo, refresca los datos mostrados cada 30 s.
@@ -790,7 +958,7 @@ impl AlpacaChartApp {
             // Misma altura mínima para todos los widgets interactivos de la fila.
             ui.spacing_mut().interact_size.y = TOOLBAR_CONTROL_HEIGHT;
             ui.label(
-                RichText::new("Alpaca Chart")
+                RichText::new("Markets")
                     .strong()
                     .size(18.0)
                     .color(pal.heading),
@@ -802,6 +970,19 @@ impl AlpacaChartApp {
                 .clicked()
             {
                 self.tab = MainTab::Chart;
+            }
+            if ui
+                .selectable_label(self.tab == MainTab::Portfolio, "Cartera")
+                .on_hover_text(
+                    "Tus inversiones, precio según fecha de compra y valor neto tras impuestos en España (IRPF)",
+                )
+                .clicked()
+            {
+                self.tab = MainTab::Portfolio;
+                if !self.portfolio.is_any_loading() {
+                    let ctx = ui.ctx().clone();
+                    self.sync_portfolio_prices(&ctx, false);
+                }
             }
             if ui
                 .selectable_label(self.tab == MainTab::Guide, "Indicadores")
@@ -896,6 +1077,7 @@ impl AlpacaChartApp {
             }
 
             if load_clicked || enter {
+                self.tab = MainTab::Chart;
                 load_now = Some((
                     self.symbol_input.clone(),
                     self.timeframe,
@@ -971,6 +1153,10 @@ impl AlpacaChartApp {
                 .on_hover_text("Buscar velas nuevas en Alpaca y actualizar la caché")
                 .clicked();
             if refresh_clicked {
+                if self.tab == MainTab::Portfolio {
+                    let ctx = ui.ctx().clone();
+                    self.sync_portfolio_prices(&ctx, true);
+                }
                 force_refresh = true;
                 load_now = Some(match &self.data {
                     Some(d) => (d.symbol.clone(), d.timeframe, d.range, d.feed),
@@ -1278,6 +1464,26 @@ impl AlpacaChartApp {
             self.request_load(&ctx, symbol, timeframe, range, feed, true);
         }
 
+        self.notice_banner_ui(ui);
+
+        if let Some(d) = &self.data
+            && !d.candles.is_empty()
+            && let Some(s) = summarize(&d.candles)
+        {
+            egui::Frame::NONE
+                .fill(pal.panel)
+                .stroke(Stroke::new(1.0, pal.border))
+                .corner_radius(8)
+                .inner_margin(egui::Margin::symmetric(14, 8))
+                .show(ui, |ui| {
+                    self.summary_bar(ui, d, &s);
+                });
+            ui.add_space(10.0);
+        }
+    }
+
+    fn notice_banner_ui(&mut self, ui: &mut Ui) {
+        let pal = self.palette();
         let mut dismiss_notice = false;
         if let Some((msg, _)) = self.notice.clone() {
             egui::Frame::NONE
@@ -1297,21 +1503,6 @@ impl AlpacaChartApp {
         }
         if dismiss_notice {
             self.notice = None;
-        }
-
-        if let Some(d) = &self.data
-            && !d.candles.is_empty()
-            && let Some(s) = summarize(&d.candles)
-        {
-            egui::Frame::NONE
-                .fill(pal.panel)
-                .stroke(Stroke::new(1.0, pal.border))
-                .corner_radius(8)
-                .inner_margin(egui::Margin::symmetric(14, 8))
-                .show(ui, |ui| {
-                    self.summary_bar(ui, d, &s);
-                });
-            ui.add_space(10.0);
         }
     }
 
@@ -1509,7 +1700,7 @@ impl AlpacaChartApp {
     }
 }
 
-impl eframe::App for AlpacaChartApp {
+impl eframe::App for MarketsApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let pal = self.palette();
@@ -1564,6 +1755,48 @@ impl eframe::App for AlpacaChartApp {
             )
             .show(ui, |ui| match self.tab {
                 MainTab::Chart => self.central_ui(ui),
+                MainTab::Portfolio => {
+                    if let Some(message) = self.setup_error.clone() {
+                        credentials_card(ui, pal, &message);
+                    } else {
+                        self.notice_banner_ui(ui);
+                        let active_sym = self
+                            .data
+                            .as_ref()
+                            .map(|d| d.symbol.clone())
+                            .or_else(|| clean_symbol(&self.symbol_input));
+                        let live_prices = self.live_prices_map();
+                        let act = self.portfolio.show(
+                            ui,
+                            pal,
+                            self.assets.as_deref(),
+                            active_sym.as_deref(),
+                            &live_prices,
+                        );
+                        if let Some(act) = act {
+                            match act {
+                                PortfolioAction::OpenChart(sym) => {
+                                    self.tab = MainTab::Chart;
+                                    self.symbol_input = sym.clone();
+                                    self.request_load(
+                                        &ctx,
+                                        sym,
+                                        self.timeframe,
+                                        self.range,
+                                        self.feed,
+                                        false,
+                                    );
+                                }
+                                PortfolioAction::SyncPrices { force_refresh } => {
+                                    self.sync_portfolio_prices(&ctx, force_refresh);
+                                }
+                                PortfolioAction::Notice(msg) => {
+                                    self.notice = Some((msg, Instant::now()));
+                                }
+                            }
+                        }
+                    }
+                }
                 MainTab::Guide => {
                     if let Some(message) = self.setup_error.clone() {
                         credentials_card(ui, pal, &message);
@@ -1574,7 +1807,7 @@ impl eframe::App for AlpacaChartApp {
             });
 
         // Mantiene el texto nítido y la interfaz viva mientras se está cargando.
-        if self.loading {
+        if self.loading || self.portfolio.is_any_loading() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
         // Los avisos de éxito caducan solos: hay que repintar para ocultarlos.
@@ -1619,7 +1852,11 @@ fn merge_candles(existing: &[Candle], fresh: &[Candle]) -> Vec<Candle> {
 }
 
 /// Busca activos por símbolo o nombre y los devuelve ordenados por relevancia.
-fn search_assets<'a>(assets: &'a [AssetInfo], query: &str, limit: usize) -> Vec<&'a AssetInfo> {
+pub(crate) fn search_assets<'a>(
+    assets: &'a [AssetInfo],
+    query: &str,
+    limit: usize,
+) -> Vec<&'a AssetInfo> {
     let q = query.trim().to_ascii_uppercase();
     if q.is_empty() {
         return Vec::new();
@@ -1658,7 +1895,7 @@ fn search_assets<'a>(assets: &'a [AssetInfo], query: &str, limit: usize) -> Vec<
 }
 
 /// Recorta nombres largos de empresas para que quepan en una sugerencia.
-fn short_name(name: &str, max_chars: usize) -> String {
+pub(crate) fn short_name(name: &str, max_chars: usize) -> String {
     let mut chars = name.chars();
     let collected: String = chars.by_ref().take(max_chars).collect();
     if chars.next().is_some() {

@@ -7,19 +7,20 @@
 
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration as StdDuration;
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{AssetInfo, Candle, Feed, RangePreset, Timeframe};
+use crate::portfolio::{DisplayCurrency, NewPortfolioLot, PortfolioConfig, PortfolioLot};
 use crate::theme::ThemeChoice;
 
 /// Clave con la que `eframe` guarda las preferencias de la aplicación.
-pub const SETTINGS_KEY: &str = "alpaca_chart_settings_v1";
+pub const SETTINGS_KEY: &str = "markets_settings_v1";
 
 /// Indicadores técnicos activos y opciones de la gráfica.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,21 +155,50 @@ pub struct CachedSeries {
     pub last_fetch_at: Option<DateTime<Utc>>,
 }
 
-/// Directorio de caché de la aplicación (`%LOCALAPPDATA%\alpaca-chart\cache` en
-/// Windows, `$XDG_CACHE_HOME/alpaca-chart` o `~/.cache/alpaca-chart` en el resto).
-pub fn cache_dir() -> Option<PathBuf> {
-    if let Some(dir) = env::var_os("ALPACA_CHART_CACHE_DIR") {
+/// Directorio de datos persistentes del usuario (`%LOCALAPPDATA%\markets` en
+/// Windows, `$XDG_DATA_HOME/markets` o `~/.local/share/markets` en el resto).
+/// Está separado de `cache` para que borrar la caché de velas nunca elimine la cartera.
+pub fn data_dir() -> Option<PathBuf> {
+    if let Some(dir) = env::var_os("MARKETS_DATA_DIR") {
         let dir = PathBuf::from(dir);
         if !dir.as_os_str().is_empty() {
             return Some(dir);
         }
     }
     if cfg!(windows) {
-        env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("alpaca-chart").join("cache"))
-    } else if let Some(dir) = env::var_os("XDG_CACHE_HOME") {
-        Some(PathBuf::from(dir).join("alpaca-chart"))
+        env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("markets"))
+    } else if let Some(dir) = env::var_os("XDG_DATA_HOME") {
+        Some(PathBuf::from(dir).join("markets"))
     } else {
-        env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache").join("alpaca-chart"))
+        env::var_os("HOME").map(|h| {
+            PathBuf::from(h)
+                .join(".local")
+                .join("share")
+                .join("markets")
+        })
+    }
+}
+
+/// Ruta de la base de datos SQLite donde se guardan las compras de la cartera.
+pub fn portfolio_db_path() -> Option<PathBuf> {
+    data_dir().map(|d| d.join("portfolio.db"))
+}
+
+/// Directorio de caché de la aplicación (`%LOCALAPPDATA%\markets\cache` en
+/// Windows, `$XDG_CACHE_HOME/markets` o `~/.cache/markets` en el resto).
+pub fn cache_dir() -> Option<PathBuf> {
+    if let Some(dir) = env::var_os("MARKETS_CACHE_DIR") {
+        let dir = PathBuf::from(dir);
+        if !dir.as_os_str().is_empty() {
+            return Some(dir);
+        }
+    }
+    if cfg!(windows) {
+        env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("markets").join("cache"))
+    } else if let Some(dir) = env::var_os("XDG_CACHE_HOME") {
+        Some(PathBuf::from(dir).join("markets"))
+    } else {
+        env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache").join("markets"))
     }
 }
 
@@ -413,6 +443,220 @@ pub fn save_assets(fetched_at: DateTime<Utc>, assets: &[AssetInfo]) -> Result<()
     Ok(())
 }
 
+// --------------------------------------------------------------- cartera ----
+//
+// Las inversiones del usuario y su configuración fiscal se guardan en una base
+// de datos SQLite propia (`portfolio.db`), independiente de la caché de velas.
+
+const PORTFOLIO_SCHEMA: &str = "
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+
+CREATE TABLE IF NOT EXISTS portfolio_lots (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    symbol           TEXT    NOT NULL,
+    shares           REAL    NOT NULL,
+    purchase_date    TEXT    NOT NULL,
+    manual_price_usd REAL,
+    fee_usd          REAL    NOT NULL DEFAULT 0.0,
+    created_at       INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS portfolio_config (
+    id                     INTEGER PRIMARY KEY CHECK (id = 1),
+    usd_to_eur             REAL    NOT NULL,
+    other_annual_gains_eur REAL    NOT NULL,
+    display_currency       TEXT    NOT NULL
+);
+";
+
+fn open_portfolio_at(db_path: &Path) -> Result<Connection> {
+    if let Some(parent) = db_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "no se pudo crear el directorio de datos {}",
+                parent.display()
+            )
+        })?;
+    }
+    let conn = Connection::open(db_path).context("no se pudo abrir la base de datos de cartera")?;
+    conn.busy_timeout(StdDuration::from_secs(3))?;
+    conn.execute_batch(PORTFOLIO_SCHEMA)?;
+    Ok(conn)
+}
+
+fn open_portfolio() -> Result<Connection> {
+    let path =
+        portfolio_db_path().context("no se pudo determinar la ruta de datos de la cartera")?;
+    open_portfolio_at(&path)
+}
+
+pub fn load_portfolio() -> Result<(Vec<PortfolioLot>, PortfolioConfig)> {
+    let conn = open_portfolio()?;
+    load_portfolio_conn(&conn)
+}
+
+fn load_portfolio_conn(conn: &Connection) -> Result<(Vec<PortfolioLot>, PortfolioConfig)> {
+    let mut stmt = conn.prepare(
+        "SELECT id, symbol, shares, purchase_date, manual_price_usd, fee_usd
+         FROM portfolio_lots
+         ORDER BY purchase_date ASC, id ASC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        let id: i64 = row.get(0)?;
+        let symbol: String = row.get(1)?;
+        let shares: f64 = row.get(2)?;
+        let date_str: String = row.get(3)?;
+        let manual_price_usd: Option<f64> = row.get(4)?;
+        let fee_usd: f64 = row.get(5)?;
+        Ok((id, symbol, shares, date_str, manual_price_usd, fee_usd))
+    })?;
+
+    let mut lots = Vec::new();
+    for row in rows {
+        let (id, symbol, shares, date_str, manual_price_usd, fee_usd) = row?;
+        let purchase_date = NaiveDate::parse_from_str(&date_str, "%Y-%m-%d")
+            .unwrap_or_else(|_| Utc::now().date_naive());
+        lots.push(PortfolioLot {
+            id,
+            symbol: symbol.trim().to_ascii_uppercase(),
+            shares,
+            purchase_date,
+            manual_price_usd,
+            fee_usd,
+        });
+    }
+
+    let cfg_row: Option<(f64, f64, String)> = conn
+        .query_row(
+            "SELECT usd_to_eur, other_annual_gains_eur, display_currency
+             FROM portfolio_config WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+
+    let config = match cfg_row {
+        Some((usd_to_eur, other_annual_gains_eur, cur)) => PortfolioConfig {
+            usd_to_eur: if usd_to_eur.is_finite() && usd_to_eur > 0.0 {
+                usd_to_eur
+            } else {
+                PortfolioConfig::default().usd_to_eur
+            },
+            other_annual_gains_eur: if other_annual_gains_eur.is_finite() {
+                other_annual_gains_eur
+            } else {
+                0.0
+            },
+            display_currency: DisplayCurrency::from_key(&cur),
+        },
+        None => PortfolioConfig::default(),
+    };
+
+    Ok((lots, config))
+}
+
+pub fn insert_portfolio_lot(lot: &NewPortfolioLot) -> Result<PortfolioLot> {
+    let conn = open_portfolio()?;
+    insert_portfolio_lot_conn(&conn, lot)
+}
+
+fn insert_portfolio_lot_conn(conn: &Connection, lot: &NewPortfolioLot) -> Result<PortfolioLot> {
+    let symbol = lot.symbol.trim().to_ascii_uppercase();
+    let date_str = lot.purchase_date.format("%Y-%m-%d").to_string();
+    conn.execute(
+        "INSERT INTO portfolio_lots
+             (symbol, shares, purchase_date, manual_price_usd, fee_usd, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            symbol,
+            lot.shares,
+            date_str,
+            lot.manual_price_usd,
+            lot.fee_usd,
+            Utc::now().timestamp(),
+        ],
+    )?;
+    let id = conn.last_insert_rowid();
+    Ok(PortfolioLot {
+        id,
+        symbol,
+        shares: lot.shares,
+        purchase_date: lot.purchase_date,
+        manual_price_usd: lot.manual_price_usd,
+        fee_usd: lot.fee_usd,
+    })
+}
+
+pub fn update_portfolio_lot(id: i64, lot: &NewPortfolioLot) -> Result<PortfolioLot> {
+    let conn = open_portfolio()?;
+    update_portfolio_lot_conn(&conn, id, lot)
+}
+
+fn update_portfolio_lot_conn(
+    conn: &Connection,
+    id: i64,
+    lot: &NewPortfolioLot,
+) -> Result<PortfolioLot> {
+    let symbol = lot.symbol.trim().to_ascii_uppercase();
+    let date_str = lot.purchase_date.format("%Y-%m-%d").to_string();
+    conn.execute(
+        "UPDATE portfolio_lots
+         SET symbol = ?1, shares = ?2, purchase_date = ?3, manual_price_usd = ?4, fee_usd = ?5
+         WHERE id = ?6",
+        params![
+            symbol,
+            lot.shares,
+            date_str,
+            lot.manual_price_usd,
+            lot.fee_usd,
+            id,
+        ],
+    )?;
+    Ok(PortfolioLot {
+        id,
+        symbol,
+        shares: lot.shares,
+        purchase_date: lot.purchase_date,
+        manual_price_usd: lot.manual_price_usd,
+        fee_usd: lot.fee_usd,
+    })
+}
+
+pub fn delete_portfolio_lot(id: i64) -> Result<()> {
+    let conn = open_portfolio()?;
+    delete_portfolio_lot_conn(&conn, id)
+}
+
+fn delete_portfolio_lot_conn(conn: &Connection, id: i64) -> Result<()> {
+    conn.execute("DELETE FROM portfolio_lots WHERE id = ?1", params![id])?;
+    Ok(())
+}
+
+pub fn save_portfolio_config(config: &PortfolioConfig) -> Result<()> {
+    let conn = open_portfolio()?;
+    save_portfolio_config_conn(&conn, config)
+}
+
+fn save_portfolio_config_conn(conn: &Connection, config: &PortfolioConfig) -> Result<()> {
+    conn.execute(
+        "INSERT INTO portfolio_config (id, usd_to_eur, other_annual_gains_eur, display_currency)
+         VALUES (1, ?1, ?2, ?3)
+         ON CONFLICT(id) DO UPDATE SET
+             usd_to_eur = excluded.usd_to_eur,
+             other_annual_gains_eur = excluded.other_annual_gains_eur,
+             display_currency = excluded.display_currency",
+        params![
+            config.usd_to_eur,
+            config.other_annual_gains_eur,
+            config.display_currency.key(),
+        ],
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -478,10 +722,10 @@ mod tests {
     #[test]
     fn sqlite_cache_roundtrip_upserts_and_tracks_coverage() {
         // No se usa el directorio real del usuario: se apunta a uno temporal.
-        let dir = env::temp_dir().join(format!("alpaca-chart-test-{}", std::process::id()));
+        let dir = env::temp_dir().join(format!("markets-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         // SAFETY: test con una única variable de entorno propia.
-        unsafe { env::set_var("ALPACA_CHART_CACHE_DIR", &dir) };
+        unsafe { env::set_var("MARKETS_CACHE_DIR", &dir) };
 
         let range_start: DateTime<Utc> = "2025-01-01T00:00:00Z".parse().unwrap();
         let candle = test_candle("2025-01-02T05:00:00Z", 10.5);
@@ -614,6 +858,89 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         // SAFETY: se limpia la variable usada solo por este test.
-        unsafe { env::remove_var("ALPACA_CHART_CACHE_DIR") };
+        unsafe { env::remove_var("MARKETS_CACHE_DIR") };
+    }
+
+    #[test]
+    fn portfolio_sqlite_crud_and_config_roundtrip() {
+        let dir = env::temp_dir().join(format!(
+            "markets-portfolio-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let db_path = dir.join("portfolio.db");
+        let conn = open_portfolio_at(&db_path).unwrap();
+
+        let (lots, cfg) = load_portfolio_conn(&conn).unwrap();
+        assert!(lots.is_empty());
+        assert_eq!(cfg, PortfolioConfig::default());
+
+        let lot1 = insert_portfolio_lot_conn(
+            &conn,
+            &NewPortfolioLot {
+                symbol: " nvda ".into(),
+                shares: 15.0,
+                purchase_date: NaiveDate::from_ymd_opt(2024, 5, 10).unwrap(),
+                manual_price_usd: None,
+                fee_usd: 1.5,
+            },
+        )
+        .unwrap();
+        let lot2 = insert_portfolio_lot_conn(
+            &conn,
+            &NewPortfolioLot {
+                symbol: "aapl".into(),
+                shares: 10.5,
+                purchase_date: NaiveDate::from_ymd_opt(2023, 11, 2).unwrap(),
+                manual_price_usd: Some(175.25),
+                fee_usd: 0.0,
+            },
+        )
+        .unwrap();
+
+        // Deben volver ordenados por fecha de compra ascendente (FIFO).
+        let (lots, _) = load_portfolio_conn(&conn).unwrap();
+        assert_eq!(lots.len(), 2);
+        assert_eq!(lots[0].id, lot2.id);
+        assert_eq!(lots[0].symbol, "AAPL");
+        assert_eq!(lots[0].manual_price_usd, Some(175.25));
+        assert_eq!(lots[1].id, lot1.id);
+        assert_eq!(lots[1].symbol, "NVDA");
+        assert_eq!(lots[1].fee_usd, 1.5);
+
+        // Actualización de un lote.
+        update_portfolio_lot_conn(
+            &conn,
+            lot1.id,
+            &NewPortfolioLot {
+                symbol: "NVDA".into(),
+                shares: 20.0,
+                purchase_date: NaiveDate::from_ymd_opt(2024, 5, 12).unwrap(),
+                manual_price_usd: Some(90.0),
+                fee_usd: 2.0,
+            },
+        )
+        .unwrap();
+
+        let new_cfg = PortfolioConfig {
+            usd_to_eur: 0.945,
+            other_annual_gains_eur: 2_500.0,
+            display_currency: DisplayCurrency::Usd,
+        };
+        save_portfolio_config_conn(&conn, &new_cfg).unwrap();
+
+        let (lots, loaded_cfg) = load_portfolio_conn(&conn).unwrap();
+        assert_eq!(loaded_cfg, new_cfg);
+        assert_eq!(lots[1].shares, 20.0);
+        assert_eq!(lots[1].manual_price_usd, Some(90.0));
+
+        // Borrado de un lote.
+        delete_portfolio_lot_conn(&conn, lot2.id).unwrap();
+        let (lots, _) = load_portfolio_conn(&conn).unwrap();
+        assert_eq!(lots.len(), 1);
+        assert_eq!(lots[0].id, lot1.id);
+
+        drop(conn);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

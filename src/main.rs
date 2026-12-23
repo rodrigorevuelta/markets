@@ -1,4 +1,4 @@
-//! Alpaca Chart: gráfica de cotizaciones de una empresa con datos de Alpaca.
+//! Markets: gráfica de cotizaciones de una empresa con datos de Alpaca.
 
 mod alpaca;
 mod app;
@@ -9,6 +9,7 @@ mod format;
 mod guide;
 mod indicators;
 mod model;
+mod portfolio;
 mod storage;
 mod stream;
 mod theme;
@@ -22,15 +23,15 @@ fn main() -> eframe::Result {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Alpaca Chart · Cotizaciones")
+            .with_title("Markets · Cotizaciones")
             .with_inner_size([1240.0, 800.0])
             .with_min_inner_size([920.0, 600.0]),
         ..Default::default()
     };
 
     eframe::run_native(
-        "Alpaca Chart",
+        "Markets",
         options,
-        Box::new(|cc| Ok(Box::new(app::AlpacaChartApp::new(cc)))),
+        Box::new(|cc| Ok(Box::new(app::MarketsApp::new(cc)))),
     )
 }

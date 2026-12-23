@@ -76,7 +76,7 @@ impl AlpacaClient {
         let http = Client::builder()
             .timeout(Duration::from_secs(30))
             .connect_timeout(Duration::from_secs(10))
-            .user_agent(concat!("alpaca-chart/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("markets/", env!("CARGO_PKG_VERSION")))
             .build()
             .context("no se pudo inicializar el cliente HTTP")?;
 

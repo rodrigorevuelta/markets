@@ -133,7 +133,7 @@ mod tests {
 
     #[test]
     fn write_csv_and_png_to_disk() {
-        let dir = std::env::temp_dir().join(format!("alpaca-chart-export-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("markets-export-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
 
         let csv_path = dir.join("velas.csv");
@@ -167,7 +167,7 @@ mod tests {
             source_size: eframe::egui::vec2(2.0, 2.0),
             pixels: vec![eframe::egui::Color32::BLACK; 2],
         };
-        let path = std::env::temp_dir().join("alpaca-chart-bad.png");
+        let path = std::env::temp_dir().join("markets-bad.png");
         assert!(write_png(&path, &image).is_err());
     }
 }

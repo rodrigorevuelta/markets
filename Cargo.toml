@@ -1,5 +1,5 @@
 [package]
-name = "alpaca-chart"
+name = "markets"
 version = "0.1.0"
 edition = "2024"
 description = "App de escritorio en Rust que consume datos de Alpaca y grafica las cotizaciones de una empresa"

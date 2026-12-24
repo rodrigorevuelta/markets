@@ -41,6 +41,11 @@ y la gráfica con [`egui_plot`](https://github.com/emilk/egui_plot).
   multidivisa en variación porcentual, índice base 100 o tipo nominal, conversor
   instantáneo de importes, tabla comparativa completa, matriz de tipos cruzados
   todas contra todas y exportación a CSV.
+- **Pestaña «Horarios»**: reloj de Madrid en directo y apertura, cierre y estado
+  actual de 41 mercados de todo el mundo (Europa, América, Asia-Pacífico y
+  África/Oriente Medio) convertidos automáticamente a hora de Madrid, con horario
+  de verano, pausas de mediodía, sesiones que cruzan medianoche (como Auckland),
+  cuenta atrás hasta el próximo cambio y referencia de la hora local de cada bolsa.
 - **Pestaña «Indicadores»**: guía integrada que explica cada indicador (qué es,
   cómo se calcula, cómo interpretarlo y advertencias) usando los mismos colores
   que la gráfica.

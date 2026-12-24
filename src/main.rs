@@ -8,6 +8,7 @@ mod export;
 mod format;
 mod fx;
 mod guide;
+mod hours;
 mod indicators;
 mod model;
 mod news;

@@ -19,6 +19,7 @@ use crate::format::{
 };
 use crate::fx::{CurrenciesAction, CurrenciesState, FxClient, FxStore};
 use crate::guide;
+use crate::hours;
 use crate::model::{AssetInfo, Candle, Feed, RangePreset, Summary, Timeframe, summarize};
 use crate::news::{
     NewsAction, NewsArticle, NewsState, YahooNewsClient, build_yahoo_queries, news_cache_key,
@@ -158,6 +159,7 @@ enum MainTab {
     Chart,
     Currencies,
     News,
+    Hours,
     Guide,
 }
 
@@ -1363,6 +1365,15 @@ impl MarketsApp {
                 }
             }
             if ui
+                .selectable_label(self.tab == MainTab::Hours, "Horarios")
+                .on_hover_text(
+                    "Horarios de apertura y cierre de todos los mercados mundiales en hora de Madrid",
+                )
+                .clicked()
+            {
+                self.tab = MainTab::Hours;
+            }
+            if ui
                 .selectable_label(self.tab == MainTab::Guide, "Indicadores")
                 .on_hover_text("Pestaña de ayuda: cómo funciona cada indicador y qué color tiene")
                 .clicked()
@@ -2262,6 +2273,7 @@ impl MarketsApp {
                 self.currencies.base_currency
             ),
             MainTab::News => self.news.subtitle(),
+            MainTab::Hours => "Horarios · Hora de Madrid".to_string(),
             MainTab::Guide => "Guía de indicadores".to_string(),
         };
 
@@ -2670,6 +2682,9 @@ impl eframe::App for MarketsApp {
                             }
                         }
                     }
+                }
+                MainTab::Hours => {
+                    hours::show(ui, pal);
                 }
                 MainTab::Guide => {
                     if let Some(message) = self.setup_error.clone() {

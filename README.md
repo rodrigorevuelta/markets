@@ -241,6 +241,7 @@ src/
 | Error de conexión | Comprueba tu conexión y, si usas un proxy, la configuración del sistema. |
 | Las sugerencias de símbolos no aparecen | La lista de activos se descarga de `paper-api.alpaca.markets`; si tus claves son solo de datos o la red lo bloquea, escribe el ticker y pulsa **Cargar** igualmente. |
 | «En vivo sin conexión» | Revisa que tu plan incluya el feed seleccionado: con **Auto** o **IEX** funciona en el plan gratuito; **SIP** requiere suscripción. |
+| La ventana entera parpadea al mover el ratón por encima | En Windows 11 24H2/25H2, la ruta rápida de composición de DWM (MPO / *independent flip*) parpadea con algunas GPU (p. ej. Intel Arc) cuando una ventana sin bordes ocupa todo el monitor. La app mantiene una ventanita auxiliar translúcida de 4×4 px que fuerza la composición normal y lo evita (`src/overlay.rs`). |
 | La ventana no se abre o se ve mal | Actualiza los controladores gráficos. La app usa el renderizador por defecto de `eframe` (wgpu). |
 
 ## Aviso

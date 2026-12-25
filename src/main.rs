@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 //! Markets: gráfica de cotizaciones de una empresa con datos de Alpaca.
 
 mod alpaca;
@@ -12,6 +14,7 @@ mod hours;
 mod indicators;
 mod model;
 mod news;
+mod overlay;
 mod portfolio;
 mod storage;
 mod stream;
@@ -128,6 +131,10 @@ fn app_icon() -> egui::IconData {
 }
 
 fn main() -> eframe::Result {
+    // Evita que Windows 11 use la ruta rápida de composición que hace
+    // parpadear toda la ventana al mover el ratón (ver `src/overlay.rs`).
+    overlay::spawn();
+
     // Carga el archivo `.env` de la carpeta actual (o de sus padres) sin pisar
     // variables de entorno ya definidas.
     let _ = dotenvy::dotenv();
